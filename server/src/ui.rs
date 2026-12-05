@@ -63,6 +63,8 @@ pub struct FleetControlApp {
 
     console_targets: std::collections::BTreeSet<String>,
     console_broadcast: bool,
+    preset_selected: Option<String>,
+    preset_confirm: Option<String>,
     console_shell: String,
     console_input: String,
     active_console_session: Option<String>,
@@ -128,6 +130,8 @@ impl FleetControlApp {
             bat_send_first: true,
             console_targets: Default::default(),
             console_broadcast: false,
+            preset_selected: None,
+            preset_confirm: None,
             console_shell: "cmd".into(),
             console_input: String::new(),
             active_console_session: None,
@@ -613,9 +617,154 @@ impl FleetControlApp {
         });
     }
 
+    /// Пишет пресет во временный .bat (PowerShell — через EncodedCommand-обёртку)
+    /// и рассылает на цели стандартным механизмом «отправить и запустить».
+    fn run_preset(&mut self, preset: &crate::presets::Preset, targets: Vec<String>) {
+        if targets.is_empty() {
+            self.status_message = "Не выбраны целевые ПК".into();
+            return;
+        }
+        let script = crate::presets::wrap_script(preset);
+        let temp = std::env::temp_dir().join(format!("fc-preset-{}.bat", uuid::Uuid::new_v4()));
+        if let Err(error) = std::fs::write(&temp, script) {
+            self.status_message = format!("Не удалось записать временный скрипт: {error}");
+            return;
+        }
+        let network = self.network.clone();
+        let timeout = self.bat_timeout;
+        let source = temp.display().to_string();
+        let tx = self.file_tx.clone();
+        self.runtime.spawn(async move {
+            let result = send_file_to_targets_ex(
+                network,
+                targets,
+                source,
+                None,
+                true,
+                timeout,
+                Vec::new(),
+                None,
+            )
+            .await
+            .map_err(|error| error.to_string());
+            let _ = tx.send(result);
+        });
+        self.status_message = format!("Скрипт «{}» отправлен на выполнение", preset.name);
+    }
+
     fn bat_tab(&mut self, ui: &mut egui::Ui) {
         let agents = self.snapshot_agents();
         ui.heading("Запуск BAT/CMD");
+
+        // ---- Готовые скрипты ----
+        ui.group(|ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Готовые скрипты").strong());
+                let presets = crate::presets::presets();
+                let current_name = self
+                    .preset_selected
+                    .as_deref()
+                    .and_then(|id| presets.iter().find(|preset| preset.id == id))
+                    .map(|preset| preset.name)
+                    .unwrap_or("Выберите скрипт\u{2026}");
+                egui::ComboBox::from_id_salt("preset_picker")
+                    .selected_text(current_name)
+                    .show_ui(ui, |ui| {
+                        let mut last_category = "";
+                        for preset in &presets {
+                            if preset.category != last_category {
+                                last_category = preset.category;
+                                ui.separator();
+                                ui.label(RichText::new(preset.category).strong());
+                            }
+                            let mut label = preset.name.to_string();
+                            if preset.dangerous {
+                                label = format!("\u{26a0} {label}");
+                            }
+                            if ui
+                                .selectable_label(
+                                    self.preset_selected.as_deref() == Some(preset.id),
+                                    label,
+                                )
+                                .clicked()
+                            {
+                                self.preset_selected = Some(preset.id.to_string());
+                                self.preset_confirm = None;
+                            }
+                        }
+                    });
+            });
+            if let Some(preset) = self
+                .preset_selected
+                .as_deref()
+                .and_then(|id| crate::presets::presets().into_iter().find(|p| p.id == id))
+            {
+                ui.label(preset.description);
+                if preset.dangerous {
+                    ui.label(
+                        RichText::new(
+                            "\u{26a0} ОПАСНЫЙ СКРИПТ: уничтожает данные. Запуск — только с подтверждением.",
+                        )
+                        .color(Color32::RED)
+                        .strong(),
+                    );
+                }
+                let shell_name = match preset.shell {
+                    crate::presets::Shell::Cmd => "cmd",
+                    crate::presets::Shell::PowerShell => "PowerShell",
+                };
+                egui::CollapsingHeader::new(format!("Показать текст скрипта ({shell_name})"))
+                    .id_salt("preset_preview")
+                    .show(ui, |ui| {
+                        let mut text = preset.script;
+                        ui.add(
+                            TextEdit::multiline(&mut text)
+                                .font(egui::TextStyle::Monospace)
+                                .desired_width(f32::INFINITY)
+                                .desired_rows(8)
+                                .interactive(false),
+                        );
+                    });
+            }
+        });
+
+        let targets = self.target_selector(ui, &agents);
+
+        // Кнопка запуска пресета — после выбора целей, использует их же.
+        if let Some(preset) = self
+            .preset_selected
+            .as_deref()
+            .and_then(|id| crate::presets::presets().into_iter().find(|p| p.id == id))
+        {
+            ui.horizontal(|ui| {
+                let awaiting_confirm = self.preset_confirm.as_deref() == Some(preset.id);
+                if preset.dangerous && !awaiting_confirm {
+                    if ui
+                        .button(format!("Запустить: {} (опасно)", preset.name))
+                        .clicked()
+                    {
+                        self.preset_confirm = Some(preset.id.to_string());
+                    }
+                } else if preset.dangerous && awaiting_confirm {
+                    ui.label(
+                        RichText::new("Уничтожить данные на целевых ПК?")
+                            .color(Color32::RED)
+                            .strong(),
+                    );
+                    if ui.button("ДА, ЗАПУСТИТЬ").clicked() {
+                        self.preset_confirm = None;
+                        self.run_preset(&preset, targets.clone());
+                    }
+                    if ui.button("Отмена").clicked() {
+                        self.preset_confirm = None;
+                    }
+                } else if ui.button(format!("Запустить: {}", preset.name)).clicked() {
+                    self.run_preset(&preset, targets.clone());
+                }
+            });
+        }
+
+        ui.separator();
         ui.checkbox(
             &mut self.bat_send_first,
             "Сначала отправить локальный файл на ПК",
@@ -660,7 +809,6 @@ impl FleetControlApp {
             );
             ui.label("сек");
         });
-        let targets = self.target_selector(ui, &agents);
         if ui.button("Запустить").clicked() {
             if targets.is_empty() {
                 self.status_message = "Не выбраны целевые ПК".into();

@@ -1,0 +1,263 @@
+//! Библиотека готовых административных скриптов для вкладки BAT.
+//! PowerShell-скрипты заворачиваются в .bat через -EncodedCommand: не ломаются
+//! о кавычки, переводы строк и кириллицу. cmd-скрипты — только ASCII в echo,
+//! потому что cmd читает bat в OEM-кодировке и кириллица превращается в мусор.
+
+pub struct Preset {
+    pub id: &'static str,
+    pub category: &'static str,
+    pub name: &'static str,
+    pub description: &'static str,
+    pub shell: Shell,
+    /// Требует двойного подтверждения в GUI: уничтожает данные или мешает работе.
+    pub dangerous: bool,
+    pub script: &'static str,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Shell {
+    Cmd,
+    PowerShell,
+}
+
+pub fn presets() -> Vec<Preset> {
+    vec![
+        // ---------- Диагностика ----------
+        Preset {
+            id: "diag-disks",
+            category: "Диагностика",
+            name: "Состояние дисков и томов",
+            description: "Показывает все диски, разделы и тома: буквы, файловые системы (включая RAW), состояние Online/Offline, здоровье. Ничего не меняет — безопасно. Результат смотрите в журнале.",
+            shell: Shell::PowerShell,
+            dangerous: false,
+            script: r#"Get-Disk | Format-Table Number, FriendlyName, @{N='Size(GB)';E={[math]::Round($_.Size/1GB,1)}}, PartitionStyle, OperationalStatus, HealthStatus -AutoSize | Out-String -Width 200
+Write-Output '--- Volumes ---'
+Get-Volume | Format-Table DriveLetter, FileSystemLabel, FileSystem, @{N='Size(GB)';E={[math]::Round($_.Size/1GB,1)}}, @{N='Free(GB)';E={[math]::Round($_.SizeRemaining/1GB,1)}}, HealthStatus -AutoSize | Out-String -Width 200
+Write-Output '--- Physical disks (SMART) ---'
+Get-PhysicalDisk | Format-Table DeviceId, FriendlyName, MediaType, HealthStatus, OperationalStatus -AutoSize | Out-String -Width 200"#,
+        },
+        Preset {
+            id: "diag-system",
+            category: "Диагностика",
+            name: "Информация о системе",
+            description: "Версия Windows, время работы, память, процессор, IP-адреса. Безопасно, ничего не меняет.",
+            shell: Shell::PowerShell,
+            dangerous: false,
+            script: r#"$os = Get-CimInstance Win32_OperatingSystem
+$cs = Get-CimInstance Win32_ComputerSystem
+$cpu = Get-CimInstance Win32_Processor
+Write-Output ("OS: " + $os.Caption + " " + $os.Version)
+Write-Output ("Uptime: " + ((Get-Date) - $os.LastBootUpTime).ToString("d\.hh\:mm"))
+Write-Output ("CPU: " + $cpu.Name)
+Write-Output ("RAM total GB: " + [math]::Round($cs.TotalPhysicalMemory/1GB,1))
+Write-Output ("RAM free GB: " + [math]::Round($os.FreePhysicalMemory/1MB,1))
+Write-Output '--- IP addresses ---'
+Get-NetIPAddress -AddressFamily IPv4 | Where-Object {$_.InterfaceAlias -notlike 'Loopback*'} | Format-Table InterfaceAlias, IPAddress, PrefixLength -AutoSize | Out-String -Width 200"#,
+        },
+        Preset {
+            id: "diag-programs",
+            category: "Диагностика",
+            name: "Установленные программы",
+            description: "Список установленных программ с версиями из реестра. Полезно проверить, что стоит на ПК класса. Ничего не меняет.",
+            shell: Shell::PowerShell,
+            dangerous: false,
+            script: r#"$paths = @('HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*')
+Get-ItemProperty $paths -ErrorAction SilentlyContinue |
+    Where-Object { $_.DisplayName } |
+    Sort-Object DisplayName |
+    Format-Table DisplayName, DisplayVersion -AutoSize | Out-String -Width 200"#,
+        },
+        Preset {
+            id: "diag-network",
+            category: "Диагностика",
+            name: "Сетевая диагностика",
+            description: "ipconfig /all, проверка шлюза и DNS. Ничего не меняет.",
+            shell: Shell::Cmd,
+            dangerous: false,
+            script: "@echo off\r\nipconfig /all\r\necho --- gateway ping ---\r\nfor /f \"tokens=2 delims=:\" %%g in ('ipconfig ^| findstr /i \"Gateway\"') do ping %%g -n 2\r\necho --- dns test ---\r\nnslookup ya.ru\r\n",
+        },
+        // ---------- Обслуживание ----------
+        Preset {
+            id: "maint-cleanup",
+            category: "Обслуживание",
+            name: "Очистка временных файлов",
+            description: "Чистит C:\\Windows\\Temp, %TEMP% всех пользователей и корзину. Безопасно для системы; незавершённые закачки в temp могут прерваться.",
+            shell: Shell::PowerShell,
+            dangerous: false,
+            script: r#"$before = (Get-PSDrive C).Free
+Remove-Item "$env:WINDIR\Temp\*" -Recurse -Force -ErrorAction SilentlyContinue
+Get-ChildItem 'C:\Users\*\AppData\Local\Temp\*' -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+Clear-RecycleBin -Force -ErrorAction SilentlyContinue
+$after = (Get-PSDrive C).Free
+Write-Output ("Freed MB: " + [math]::Round(($after - $before)/1MB, 1))
+Write-Output ("Free GB now: " + [math]::Round($after/1GB, 1))"#,
+        },
+        Preset {
+            id: "maint-winget",
+            category: "Обслуживание",
+            name: "Обновить программы (winget)",
+            description: "Обновляет все программы, установленные через winget. Игры и софт, поставленные другими способами, не затрагиваются — для них используйте шаблон обновления игр. Может занять десятки минут — ставьте большой таймаут (3600).",
+            shell: Shell::Cmd,
+            dangerous: false,
+            script: "@echo off\r\nwinget upgrade --all --silent --accept-package-agreements --accept-source-agreements --disable-interactivity\r\necho EXITCODE=%errorlevel%\r\n",
+        },
+        Preset {
+            id: "maint-games",
+            category: "Обслуживание",
+            name: "Обновление игр — шаблон",
+            description: "ШАБЛОН — отредактируйте под ваши лаунчеры и пути перед запуском. Примеры для Steam, Epic, Battle.net внутри. Типовой приём: лаунчер с параметрами сам докачивает обновления.",
+            shell: Shell::Cmd,
+            dangerous: false,
+            script: "@echo off\r\nrem === GAME UPDATE TEMPLATE - edit paths for your PCs ===\r\nrem Steam: force update of all installed games\r\nrem \"C:\\Program Files (x86)\\Steam\\steam.exe\" -silent -shutdown\r\nrem timeout /t 5\r\nrem start \"\" \"C:\\Program Files (x86)\\Steam\\steam.exe\" steam://open/downloads\r\nrem\r\nrem Epic Games Launcher: check updates\r\nrem start \"\" \"C:\\Program Files (x86)\\Epic Games\\Launcher\\Portal\\Binaries\\Win32\\EpicGamesLauncher.exe\"\r\nrem\r\nrem Manual copy update example: sync game folder from a master PC share\r\nrem robocopy \\\\SERVER\\Games\\CS16 \"D:\\Games\\CS16\" /MIR /R:2 /W:5\r\nrem\r\necho EDIT THIS SCRIPT BEFORE USE - it does nothing as-is\r\n",
+        },
+        // ---------- Диски ----------
+        Preset {
+            id: "disk-chkdsk",
+            category: "Диски",
+            name: "Проверка диска D: (chkdsk)",
+            description: "Read-only проверка диска D: без исправлений — сначала посмотрите, что с ним. Для исправления запустите вручную с /f через консоль. Букву поменяйте под себя.",
+            shell: Shell::Cmd,
+            dangerous: false,
+            script: "@echo off\r\nchkdsk D:\r\necho EXITCODE=%errorlevel%\r\n",
+        },
+        Preset {
+            id: "disk-fix-raw",
+            category: "Диски",
+            name: "ВОССТАНОВИТЬ RAW-диск (пересоздать)",
+            description: "Находит тома с файловой системой RAW вне системного диска и пересоздаёт их в NTFS с той же буквой. ВСЕ ДАННЫЕ НА ЭТИХ ТОМАХ БУДУТ УНИЧТОЖЕНЫ. Для RAW восстановить файлы всё равно нельзя без специального софта — это штатное восстановление работоспособности. Системный диск (с C:) скрипт не трогает никогда.",
+            shell: Shell::PowerShell,
+            dangerous: true,
+            script: r#"$systemDisk = (Get-Partition -DriveLetter C -ErrorAction Stop).DiskNumber
+$rawVolumes = Get-Volume -ErrorAction SilentlyContinue | Where-Object { $_.FileSystem -eq 'RAW' }
+if (-not $rawVolumes) { Write-Output 'No RAW volumes found'; exit 0 }
+foreach ($vol in $rawVolumes) {
+    $part = Get-Partition -DriveLetter $vol.DriveLetter -ErrorAction SilentlyContinue
+    if ($part -and $part.DiskNumber -eq $systemDisk) {
+        Write-Output ("SKIP " + $vol.DriveLetter + ": - on system disk, refusing")
+        continue
+    }
+    $letter = $vol.DriveLetter
+    Write-Output ("Wiping RAW volume " + $letter + ": and formatting to NTFS...")
+    try {
+        Format-Volume -DriveLetter $letter -FileSystem NTFS -NewFileSystemLabel 'Games' -Confirm:$false -Force -ErrorAction Stop
+        Write-Output ("OK " + $letter + ": formatted")
+    } catch {
+        Write-Output ("FAIL " + $letter + ": " + $_.Exception.Message + " - trying partition recreate")
+        if ($part) {
+            $disk = $part.DiskNumber
+            $part | Remove-Partition -Confirm:$false -ErrorAction SilentlyContinue
+            $np = New-Partition -DiskNumber $disk -UseMaximumSize -DriveLetter $letter -ErrorAction SilentlyContinue
+            if ($np) {
+                Format-Volume -Partition $np -FileSystem NTFS -NewFileSystemLabel 'Games' -Confirm:$false -Force -ErrorAction SilentlyContinue
+                Write-Output ("OK " + $letter + ": partition recreated and formatted")
+            } else {
+                Write-Output ("FAIL " + $letter + ": could not create partition")
+            }
+        }
+    }
+}
+Write-Output '--- final state ---'
+Get-Volume | Format-Table DriveLetter, FileSystemLabel, FileSystem, HealthStatus -AutoSize | Out-String -Width 200"#,
+        },
+        Preset {
+            id: "disk-init-new",
+            category: "Диски",
+            name: "Инициализировать новый/пустой диск",
+            description: "Находит НЕинициализированные диски (RAW partition style, без разделов), инициализирует в GPT, создаёт раздел NTFS с буквой D:. Трогает только совсем пустые диски без единого раздела. Уничтожает всё, что могло остаться в неразмеченной области.",
+            shell: Shell::PowerShell,
+            dangerous: true,
+            script: r#"$systemDisk = (Get-Partition -DriveLetter C -ErrorAction Stop).DiskNumber
+$targets = Get-Disk | Where-Object { $_.PartitionStyle -eq 'RAW' -and $_.Number -ne $systemDisk }
+if (-not $targets) { Write-Output 'No uninitialized disks found'; exit 0 }
+foreach ($disk in $targets) {
+    Write-Output ("Initializing disk " + $disk.Number + " (" + [math]::Round($disk.Size/1GB,1) + " GB)...")
+    try {
+        Initialize-Disk -Number $disk.Number -PartitionStyle GPT -Confirm:$false -ErrorAction Stop
+        $np = New-Partition -DiskNumber $disk.Number -UseMaximumSize -AssignDriveLetter -ErrorAction Stop
+        Format-Volume -Partition $np -FileSystem NTFS -NewFileSystemLabel 'Games' -Confirm:$false -Force -ErrorAction Stop
+        Write-Output ("OK disk " + $disk.Number + " -> letter " + $np.DriveLetter + " formatted")
+    } catch {
+        Write-Output ("FAIL disk " + $disk.Number + ": " + $_.Exception.Message)
+    }
+}
+Write-Output '--- final state ---'
+Get-Disk | Format-Table Number, PartitionStyle, HealthStatus -AutoSize | Out-String -Width 200
+Get-Volume | Format-Table DriveLetter, FileSystemLabel, FileSystem -AutoSize | Out-String -Width 200"#,
+        },
+        // ---------- Питание/система ----------
+        Preset {
+            id: "power-reboot",
+            category: "Система",
+            name: "Перезагрузка через 1 минуту",
+            description: "shutdown /r с задержкой 60 секунд и сообщением пользователю — ученик видит предупреждение. Отменяется следующим пресетом. Текущая работа на ПК прервётся.",
+            shell: Shell::Cmd,
+            dangerous: false,
+            script: "@echo off\r\nshutdown /r /t 60 /c \"Reboot by administrator in 60 seconds\"\r\necho EXITCODE=%errorlevel%\r\n",
+        },
+        Preset {
+            id: "power-abort",
+            category: "Система",
+            name: "Отмена перезагрузки/выключения",
+            description: "Отменяет запланированный shutdown, если успеть до конца таймера.",
+            shell: Shell::Cmd,
+            dangerous: false,
+            script: "@echo off\r\nshutdown /a\r\necho EXITCODE=%errorlevel%\r\n",
+        },
+        Preset {
+            id: "power-kill",
+            category: "Система",
+            name: "Завершить процесс — шаблон",
+            description: "ШАБЛОН — замените game.exe на нужное имя процесса. Убивает процесс на всех выбранных ПК: зависшая игра, запрещённая программа.",
+            shell: Shell::Cmd,
+            dangerous: false,
+            script: "@echo off\r\nrem EDIT: replace game.exe with the real process name\r\ntaskkill /f /im game.exe\r\necho EXITCODE=%errorlevel%\r\n",
+        },
+    ]
+}
+
+/// Оборачивает PowerShell-скрипт в .bat через -EncodedCommand: устойчиво
+/// к кавычкам, переводам строк и кириллице (base64 от UTF-16LE).
+pub fn wrap_script(preset: &Preset) -> String {
+    match preset.shell {
+        Shell::Cmd => preset.script.to_string(),
+        Shell::PowerShell => {
+            let wide: Vec<u8> = preset
+                .script
+                .encode_utf16()
+                .flat_map(|unit| unit.to_le_bytes())
+                .collect();
+            use base64::Engine;
+            let encoded = base64::engine::general_purpose::STANDARD.encode(wide);
+            format!(
+                "@echo off\r\npowershell -NoProfile -ExecutionPolicy Bypass -EncodedCommand {encoded}\r\necho EXITCODE=%errorlevel%\r\n"
+            )
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn wrap_powershell_produces_encoded_command() {
+        let presets = super::presets();
+        let ps = presets
+            .iter()
+            .find(|preset| preset.shell == super::Shell::PowerShell)
+            .unwrap();
+        let wrapped = super::wrap_script(ps);
+        assert!(wrapped.contains("-EncodedCommand"));
+        assert!(wrapped.starts_with("@echo off"));
+    }
+
+    #[test]
+    fn every_preset_has_content() {
+        for preset in super::presets() {
+            assert!(!preset.script.is_empty(), "{}: empty script", preset.id);
+            assert!(
+                !preset.description.is_empty(),
+                "{}: empty description",
+                preset.id
+            );
+        }
+    }
+}

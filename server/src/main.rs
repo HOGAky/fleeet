@@ -6,6 +6,7 @@ mod installer;
 mod journal;
 mod net;
 mod ops;
+mod presets;
 mod registry;
 mod setup;
 mod state;
