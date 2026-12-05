@@ -59,53 +59,46 @@ fn handle_connection(
         .next()
         .unwrap_or("/");
 
-    let files = match share.build_files() {
-        Some(files) => files,
-        None => {
-            return respond(
-                &mut stream,
-                503,
-                "text/plain; charset=utf-8",
-                b"agent binary is not embedded in this server".as_ref(),
-            );
-        }
-    };
-
+    // Index-страница отдаётся inline (браузер показывает), файлы — как attachment
+    // с правильным именем: install.bat ищет остальные файлы рядом с собой,
+    // поэтому имена при скачивании должны сохраняться.
     match path {
-        "/" | "/index.html" => {
-            let body = index_page();
+        "/" | "/index.html" => respond(
+            &mut stream,
+            200,
+            "text/html; charset=utf-8",
+            None,
+            index_page().as_bytes(),
+        ),
+        "/agent.exe" | "/agent.toml" | "/server-cert.pem" | "/install.bat" => {
+            let files = match share.build_files() {
+                Some(files) => files,
+                None => {
+                    return respond(
+                        &mut stream,
+                        503,
+                        "text/plain; charset=utf-8",
+                        None,
+                        b"agent binary is not embedded in this server".as_ref(),
+                    );
+                }
+            };
+            let filename = &path[1..];
+            let body: &[u8] = match path {
+                "/agent.exe" => &files.agent_exe,
+                "/agent.toml" => files.agent_toml.as_bytes(),
+                "/server-cert.pem" => &files.server_cert_pem,
+                _ => files.install_bat.as_bytes(),
+            };
             respond(
                 &mut stream,
                 200,
-                "text/html; charset=utf-8",
-                body.as_bytes(),
+                "application/octet-stream",
+                Some(filename),
+                body,
             )
         }
-        "/agent.exe" => respond(
-            &mut stream,
-            200,
-            "application/octet-stream",
-            &files.agent_exe,
-        ),
-        "/agent.toml" => respond(
-            &mut stream,
-            200,
-            "application/octet-stream",
-            files.agent_toml.as_bytes(),
-        ),
-        "/server-cert.pem" => respond(
-            &mut stream,
-            200,
-            "application/octet-stream",
-            &files.server_cert_pem,
-        ),
-        "/install.bat" => respond(
-            &mut stream,
-            200,
-            "application/octet-stream",
-            files.install_bat.as_bytes(),
-        ),
-        _ => respond(&mut stream, 404, "text/plain", b"not found".as_ref()),
+        _ => respond(&mut stream, 404, "text/plain", None, b"not found".as_ref()),
     }
 }
 
@@ -113,6 +106,7 @@ fn respond(
     stream: &mut std::net::TcpStream,
     status: u16,
     content_type: &str,
+    download_filename: Option<&str>,
     body: &[u8],
 ) -> std::io::Result<()> {
     let status_text = match status {
@@ -120,9 +114,11 @@ fn respond(
         404 => "Not Found",
         _ => "Service Unavailable",
     };
-    // Content-Disposition заставляет браузер сохранять файл, а не показывать его.
+    let disposition = download_filename
+        .map(|name| format!("Content-Disposition: attachment; filename=\"{name}\"\r\n"))
+        .unwrap_or_default();
     let header = format!(
-        "HTTP/1.1 {status} {status_text}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nContent-Disposition: attachment\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status} {status_text}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n{disposition}Connection: close\r\n\r\n",
         body.len()
     );
     stream.write_all(header.as_bytes())?;
