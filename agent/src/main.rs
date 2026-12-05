@@ -89,6 +89,17 @@ fn main() -> Result<()> {
             }
         });
         tracing::info!(agent_id = %config.agent.id, server = %config.agent.server, "starting FleetControl agent");
+        // Служба живёт неделями — чистим старые логи не только при старте, но и раз в час.
+        let log_file = config.logging.file.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+                let path = PathBuf::from(&log_file);
+                if let (Some(dir), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) {
+                    cleanup_old_logs(dir, name);
+                }
+            }
+        });
         let token_path = crate::config::token_file_path(&config_path);
         run_agent(config, token_path, shutdown_rx).await
     })
@@ -105,7 +116,9 @@ fn init_logging(config: &AgentConfig) -> Option<tracing_appender::non_blocking::
         .and_then(|name| name.to_str())
         .unwrap_or("fleetcontrol-agent.log");
     std::fs::create_dir_all(directory).ok();
-    let appender = tracing_appender::rolling::never(directory, file_name);
+    cleanup_old_logs(directory, file_name);
+    // Дневная ротация + автоочистка: на диске остаются только последние 24 часа.
+    let appender = tracing_appender::rolling::daily(directory, file_name);
     let (writer, guard) = tracing_appender::non_blocking(appender);
     let filter =
         EnvFilter::try_new(&config.logging.level).unwrap_or_else(|_| EnvFilter::new("info"));
@@ -115,4 +128,30 @@ fn init_logging(config: &AgentConfig) -> Option<tracing_appender::non_blocking::
         .with_ansi(false)
         .init();
     Some(guard)
+}
+
+/// Удаляет ротированные логи старше 24 часов. Текущий файл не трогает:
+/// tracing-appender хранит дневные файлы как `agent.log.YYYY-MM-DD`.
+fn cleanup_old_logs(directory: &std::path::Path, file_name: &str) {
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return;
+    };
+    let max_age = std::time::Duration::from_secs(24 * 3600);
+    let now = std::time::SystemTime::now();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if !name.starts_with(&format!("{file_name}.")) {
+            continue;
+        }
+        let too_old = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|mtime| now.duration_since(mtime).ok())
+            .is_some_and(|age| age > max_age);
+        if too_old {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }

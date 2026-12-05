@@ -112,10 +112,40 @@ Write-Output ("Free GB now: " + [math]::Round($after/1GB, 1))"#,
         },
         // ---------- Диски ----------
         Preset {
+            id: "disk-repair-raw",
+            category: "Диски",
+            name: "Починить RAW БЕЗ потери данных",
+            description: "Первая помощь RAW-диску: пересканирование дисков, перевод Offline в Online, затем chkdsk /f по всем RAW-томам вне системного диска. chkdsk часто восстанавливает NTFS, если разметка живая — игры остаются на месте. Ничего не форматирует и не удаляет. Смотрите вывод в журнале: если chkdsk не смог — данные ещё можно спасти TestDisk/R-Studio, главное НЕ форматировать.",
+            shell: Shell::PowerShell,
+            dangerous: false,
+            script: r#"Write-Output '--- rescanning disks ---'
+'re-scan' | Out-Null
+Get-Disk | Where-Object { $_.OperationalStatus -contains 'Offline' } | ForEach-Object {
+    Write-Output ("Bringing disk " + $_.Number + " online...")
+    Set-Disk -Number $_.Number -IsOffline $false -ErrorAction SilentlyContinue
+    Set-Disk -Number $_.Number -IsReadOnly $false -ErrorAction SilentlyContinue
+}
+$systemDisk = (Get-Partition -DriveLetter C -ErrorAction Stop).DiskNumber
+$rawVolumes = Get-Volume -ErrorAction SilentlyContinue | Where-Object { $_.FileSystem -eq 'RAW' -and $_.DriveLetter }
+if (-not $rawVolumes) { Write-Output 'No RAW volumes with letters found. State:'; Get-Volume | Format-Table DriveLetter, FileSystem, HealthStatus -AutoSize | Out-String -Width 200; exit 0 }
+foreach ($vol in $rawVolumes) {
+    $part = Get-Partition -DriveLetter $vol.DriveLetter -ErrorAction SilentlyContinue
+    if ($part -and $part.DiskNumber -eq $systemDisk) {
+        Write-Output ("SKIP " + $vol.DriveLetter + ": - system disk, refusing")
+        continue
+    }
+    Write-Output ("--- chkdsk " + $vol.DriveLetter + ": /f ---")
+    & chkdsk ("{0}:" -f $vol.DriveLetter) /f 2>&1 | Out-String | Write-Output
+}
+Write-Output '--- final state ---'
+Get-Volume | Format-Table DriveLetter, FileSystemLabel, FileSystem, HealthStatus -AutoSize | Out-String -Width 200
+Write-Output 'If a volume is still RAW: do NOT format it - use TestDisk or R-Studio first if the data matters.'"#,
+        },
+        Preset {
             id: "disk-chkdsk",
             category: "Диски",
             name: "Проверка диска D: (chkdsk)",
-            description: "Read-only проверка диска D: без исправлений — сначала посмотрите, что с ним. Для исправления запустите вручную с /f через консоль. Букву поменяйте под себя.",
+            description: "Read-only проверка диска D: без исправлений — сначала посмотрите, что с ним. Для исправления есть пресет ремонта RAW выше. Букву поменяйте под себя.",
             shell: Shell::Cmd,
             dangerous: false,
             script: "@echo off\r\nchkdsk D:\r\necho EXITCODE=%errorlevel%\r\n",
@@ -123,8 +153,8 @@ Write-Output ("Free GB now: " + [math]::Round($after/1GB, 1))"#,
         Preset {
             id: "disk-fix-raw",
             category: "Диски",
-            name: "ВОССТАНОВИТЬ RAW-диск (пересоздать)",
-            description: "Находит тома с файловой системой RAW вне системного диска и пересоздаёт их в NTFS с той же буквой. ВСЕ ДАННЫЕ НА ЭТИХ ТОМАХ БУДУТ УНИЧТОЖЕНЫ. Для RAW восстановить файлы всё равно нельзя без специального софта — это штатное восстановление работоспособности. Системный диск (с C:) скрипт не трогает никогда.",
+            name: "Форматировать RAW (ПОСЛЕДНЯЯ мера)",
+            description: "ВНИМАНИЕ: ПОЛНОЕ УНИЧТОЖЕНИЕ данных на RAW-томах. Только ПОСЛЕ того, как «Починить RAW без потери данных» не помог и данные либо спасены TestDisk/R-Studio, либо не нужны. Если на диске игры — сначала пробуйте ремонт! Системный диск скрипт не трогает никогда.",
             shell: Shell::PowerShell,
             dangerous: true,
             script: r#"$systemDisk = (Get-Partition -DriveLetter C -ErrorAction Stop).DiskNumber

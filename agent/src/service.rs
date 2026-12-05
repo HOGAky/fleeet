@@ -6,8 +6,36 @@ pub const SERVICE_NAME: &str = "FleetControlAgent";
 pub const INSTALL_DIR: &str = r"C:\Program Files\FleetControl";
 pub const PROGRAM_DATA_DIR: &str = r"C:\ProgramData\FleetControl";
 
+/// Спрашивает папку установки с разумным дефолтом. В неинтерактивном режиме
+/// (stdin закрыт) — молча дефолт. Отклоняет неабсолютные пути и подозрительные
+/// пользовательские каталоги: в Downloads/рабочем столе ученика службе не место.
+fn choose_install_dir() -> PathBuf {
+    use std::io::Write;
+    print!("Install directory [C:\\Program Files\\FleetControl] (Enter = default): ");
+    let _ = std::io::stdout().flush();
+    let mut line = String::new();
+    if std::io::stdin().read_line(&mut line).is_ok() {
+        let trimmed = line.trim().trim_matches('"');
+        if trimmed.is_empty() {
+            return PathBuf::from(INSTALL_DIR);
+        }
+        let candidate = PathBuf::from(trimmed);
+        if !candidate.is_absolute() {
+            println!("Not an absolute path, using default");
+        } else if trimmed.starts_with(r"C:\Users\") {
+            println!("Refusing user-writable location, using default");
+        } else {
+            return candidate;
+        }
+    }
+    PathBuf::from(INSTALL_DIR)
+}
+
 pub fn install_service(current_exe: &Path) -> Result<()> {
-    std::fs::create_dir_all(INSTALL_DIR)?;
+    println!("FleetControl Agent installer");
+    let install_dir = choose_install_dir();
+    println!("Installing to {}", install_dir.display());
+    std::fs::create_dir_all(&install_dir)?;
     std::fs::create_dir_all(PROGRAM_DATA_DIR)?;
     std::fs::create_dir_all(r"C:\ProgramData\FleetControl\files")?;
     std::fs::create_dir_all(r"C:\ProgramData\FleetControl\logs")?;
@@ -28,7 +56,7 @@ pub fn install_service(current_exe: &Path) -> Result<()> {
         }
         println!("Bundle found: server config and certificate extracted");
     }
-    let target = PathBuf::from(INSTALL_DIR).join("agent.exe");
+    let target = install_dir.join("agent.exe");
     std::fs::copy(current_exe, &target)?;
     let config_path = PathBuf::from(PROGRAM_DATA_DIR).join("agent.toml");
     if !config_path.exists() {
