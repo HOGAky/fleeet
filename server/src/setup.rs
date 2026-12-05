@@ -1,0 +1,175 @@
+use std::path::{Path, PathBuf};
+
+/// Каталог установки сервера в production.
+pub const INSTALL_DIR: &str = r"C:\Program Files\FleetControl";
+pub const DATA_DIR: &str = r"C:\ProgramData\FleetControl";
+
+/// Встроенный в серверный бинарник agent.exe (если собран с resources/agent.exe).
+#[cfg(embedded_agent)]
+pub const EMBEDDED_AGENT: &[u8] = include_bytes!("../resources/agent.exe");
+
+pub fn has_embedded_agent() -> bool {
+    cfg!(embedded_agent)
+}
+
+/// Возвращает байты agent.exe: сначала встроенный ресурс, затем файл рядом с server.exe
+/// или в каталоге установки. Нужен для удалённой установки агентов.
+pub fn agent_binary_bytes() -> Option<Vec<u8>> {
+    #[cfg(embedded_agent)]
+    {
+        return Some(EMBEDDED_AGENT.to_vec());
+    }
+    #[allow(unreachable_code)]
+    find_agent_binary_on_disk().and_then(|path| std::fs::read(path).ok())
+}
+
+/// Ищет agent.exe на диске: рядом с текущим exe, в каталоге установки, в cwd.
+fn find_agent_binary_on_disk() -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("agent.exe"));
+            candidates.push(dir.join("fleetcontrol-agent.exe"));
+        }
+    }
+    candidates.push(Path::new(INSTALL_DIR).join("agent.exe"));
+    candidates.push(PathBuf::from("agent.exe"));
+    candidates.push(PathBuf::from("fleetcontrol-agent.exe"));
+    candidates.into_iter().find(|path| path.exists())
+}
+
+/// Проверка прав администратора: `net session` доступна только с повышением.
+fn is_elevated() -> bool {
+    std::process::Command::new("net")
+        .args(["session"])
+        .output()
+        .map(|output| output.status.success())
+        .unwrap_or(false)
+}
+
+pub struct SetupReport {
+    /// Полная автоустановка выполнена при этом запуске.
+    pub installed_fresh: bool,
+    pub messages: Vec<String>,
+}
+
+/// Самоустановка сервера при первом запуске из любого места:
+/// копирует exe в Program Files, выгружает встроенный agent.exe,
+/// открывает порт в брандмауэре, создаёт задачу автозапуска.
+/// Вызывается только когда конфиг в ProgramData ещё не создан (первый запуск).
+pub fn auto_install() -> SetupReport {
+    let mut report = SetupReport {
+        installed_fresh: false,
+        messages: Vec::new(),
+    };
+    if !cfg!(windows) || !is_elevated() {
+        report
+            .messages
+            .push("Нет прав администратора: работаем в portable-режиме, файлы рядом с exe".into());
+        return report;
+    }
+
+    let install_dir = Path::new(INSTALL_DIR);
+    let data_dir = Path::new(DATA_DIR);
+    if std::fs::create_dir_all(install_dir).is_err() || std::fs::create_dir_all(data_dir).is_err() {
+        report
+            .messages
+            .push("Не удалось создать каталоги установки".into());
+        return report;
+    }
+
+    // Копируем сам сервер в Program Files (если запущен не оттуда).
+    if let Ok(exe) = std::env::current_exe() {
+        let target = install_dir.join("server.exe");
+        let same = exe
+            .canonicalize()
+            .ok()
+            .zip(target.canonicalize().ok())
+            .map(|(a, b)| a == b)
+            .unwrap_or(false);
+        if !same {
+            match std::fs::copy(&exe, &target) {
+                Ok(_) => report
+                    .messages
+                    .push(format!("Сервер установлен в {}", target.display())),
+                Err(error) => report
+                    .messages
+                    .push(format!("Не удалось скопировать server.exe: {error}")),
+            }
+        }
+    }
+
+    // Выгружаем agent.exe для последующей удалённой установки.
+    let agent_target = install_dir.join("agent.exe");
+    if !agent_target.exists() {
+        if let Some(bytes) = agent_binary_bytes() {
+            match std::fs::write(&agent_target, &bytes) {
+                Ok(_) => report
+                    .messages
+                    .push(format!("agent.exe выгружен в {}", agent_target.display())),
+                Err(error) => report
+                    .messages
+                    .push(format!("Не удалось записать agent.exe: {error}")),
+            }
+        }
+    }
+
+    // Брандмауэр: удаляем старое правило (игнорируя отсутствие) и создаём заново.
+    let _ = std::process::Command::new("netsh")
+        .args([
+            "advfirewall",
+            "firewall",
+            "delete",
+            "rule",
+            "name=FleetControl Server 9000",
+        ])
+        .output();
+    let firewall = std::process::Command::new("netsh")
+        .args([
+            "advfirewall",
+            "firewall",
+            "add",
+            "rule",
+            "name=FleetControl Server 9000",
+            "dir=in",
+            "action=allow",
+            "protocol=TCP",
+            "localport=9000",
+            "profile=domain,private",
+        ])
+        .output();
+    match firewall {
+        Ok(output) if output.status.success() => {
+            report
+                .messages
+                .push("Порт 9000 открыт в брандмауэре (Domain/Private)".into());
+        }
+        _ => report
+            .messages
+            .push("Не удалось открыть порт 9000 — откройте вручную".into()),
+    }
+
+    // Автозапуск GUI сервера при входе администратора.
+    let task = std::process::Command::new("schtasks")
+        .args([
+            "/create",
+            "/f",
+            "/tn",
+            "FleetControlServer",
+            "/sc",
+            "onlogon",
+            "/rl",
+            "highest",
+            "/tr",
+            "\"C:\\Program Files\\FleetControl\\server.exe\"",
+        ])
+        .output();
+    if matches!(task, Ok(output) if output.status.success()) {
+        report
+            .messages
+            .push("Автозапуск сервера при входе настроен (планировщик задач)".into());
+    }
+
+    report.installed_fresh = true;
+    report
+}

@@ -186,6 +186,12 @@ pub fn load_or_create(path: &Path) -> Result<AgentConfig> {
     let text = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
     let mut config: AgentConfig =
         toml::from_str(&text).with_context(|| format!("parse {}", path.display()))?;
+    // "auto" — маркер удалённой установки с сервера: реальный id заранее неизвестен,
+    // поэтому выводим его из имени компьютера при первом запуске.
+    if config.agent.id.is_empty() || config.agent.id == "auto" {
+        let hostname = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "unknown".into());
+        config.agent.id = sanitize_agent_id(&hostname);
+    }
     if config.files.allowed_dirs.is_empty() {
         config
             .files

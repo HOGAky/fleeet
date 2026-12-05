@@ -24,6 +24,7 @@ type FileInfoResult = (String, Result<(u64, String), String>);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tab {
     Computers,
+    Network,
     Files,
     Bat,
     Console,
@@ -82,6 +83,13 @@ pub struct FleetControlApp {
     journal_file_filter: String,
     journal_date_filter: String,
     show_install_key: bool,
+
+    scan_state: crate::discovery::SharedScan,
+    scan_prefix: String,
+    deploy_state: crate::deploy::SharedDeploy,
+    deploy_username: String,
+    deploy_password: String,
+    deploy_selected: HashSet<std::net::Ipv4Addr>,
 }
 
 impl FleetControlApp {
@@ -138,6 +146,17 @@ impl FleetControlApp {
             journal_file_filter: String::new(),
             journal_date_filter: String::new(),
             show_install_key: false,
+            scan_state: Default::default(),
+            scan_prefix: crate::discovery::primary_ipv4()
+                .map(|ip| {
+                    let octets = ip.octets();
+                    format!("{}.{}.{}", octets[0], octets[1], octets[2])
+                })
+                .unwrap_or_else(|| "192.168.1".into()),
+            deploy_state: Default::default(),
+            deploy_username: ".\\Administrator".into(),
+            deploy_password: String::new(),
+            deploy_selected: HashSet::new(),
         }
     }
 
@@ -200,6 +219,7 @@ impl FleetControlApp {
             });
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut self.tab, Tab::Computers, "ПК");
+                ui.selectable_value(&mut self.tab, Tab::Network, "Сеть");
                 ui.selectable_value(&mut self.tab, Tab::Files, "Отправка файлов");
                 ui.selectable_value(&mut self.tab, Tab::Bat, "Запуск BAT");
                 ui.selectable_value(&mut self.tab, Tab::Console, "Консоль");
@@ -930,6 +950,219 @@ impl FleetControlApp {
         });
     }
 
+    /// Вкладка «Сеть»: сканирование LAN и удалённая установка агентов.
+    /// Поток простой: сканируем подсеть -> видим включённые ПК -> вводим учётные
+    /// данные локального администратора тех машин -> агент ставится сам через
+    /// административный ресурс C$ и sc.exe, без хождения по классу.
+    fn network_tab(&mut self, ui: &mut egui::Ui) {
+        // Одноразовый баннер автоустановки первого запуска.
+        if let Ok(mut shared) = self.shared.write() {
+            if !shared.setup_messages.is_empty() {
+                let messages = std::mem::take(&mut shared.setup_messages);
+                self.status_message = format!("Автоустановка: {}", messages.join("; "));
+            }
+        }
+
+        ui.heading("Сканирование локальной сети");
+        ui.horizontal(|ui| {
+            ui.label("Подсеть:");
+            ui.add(TextEdit::singleline(&mut self.scan_prefix).desired_width(110.0));
+            ui.label(".0/24");
+            let scanning = self
+                .scan_state
+                .lock()
+                .map(|state| state.in_progress)
+                .unwrap_or(false);
+            if ui
+                .add_enabled(!scanning, egui::Button::new("Сканировать"))
+                .clicked()
+            {
+                let agent_ips: Vec<std::net::Ipv4Addr> = self
+                    .shared
+                    .read()
+                    .map(|state| {
+                        state
+                            .agents
+                            .values()
+                            .filter_map(|agent| agent.ip.parse().ok())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                crate::discovery::scan_subnet(
+                    self.scan_state.clone(),
+                    self.scan_prefix.trim().to_string(),
+                    agent_ips,
+                );
+            }
+            if let Ok(state) = self.scan_state.lock() {
+                if state.in_progress {
+                    ui.label(format!("сканировано {} / {}", state.scanned, state.total));
+                }
+            }
+        });
+        ui.label(RichText::new("Находим компьютеры по открытому порту SMB (445). Если ПК не найден — проверьте, что он включён и в той же сети.").color(Color32::GRAY).small());
+        ui.separator();
+
+        // Таблица найденных хостов.
+        let hosts = self
+            .scan_state
+            .lock()
+            .map(|state| state.hosts.clone())
+            .unwrap_or_default();
+        if !hosts.is_empty() {
+            ui.horizontal(|ui| {
+                if ui.button("Выбрать все без агента").clicked() {
+                    self.deploy_selected = hosts
+                        .iter()
+                        .filter(|host| !host.is_agent && host.smb_open)
+                        .map(|host| host.ip)
+                        .collect();
+                }
+                if ui.button("Снять выбор").clicked() {
+                    self.deploy_selected.clear();
+                }
+                ui.label(format!("Выбрано: {}", self.deploy_selected.len()));
+            });
+            egui::Grid::new("scan_grid").striped(true).show(ui, |ui| {
+                ui.strong("Выбор");
+                ui.strong("IP");
+                ui.strong("Имя");
+                ui.strong("SMB");
+                ui.strong("WinRM");
+                ui.strong("Статус");
+                ui.end_row();
+                for host in &hosts {
+                    let mut selected = self.deploy_selected.contains(&host.ip);
+                    if ui.checkbox(&mut selected, "").changed() {
+                        if selected {
+                            self.deploy_selected.insert(host.ip);
+                        } else {
+                            self.deploy_selected.remove(&host.ip);
+                        }
+                    }
+                    ui.monospace(host.ip.to_string());
+                    ui.label(host.hostname.as_deref().unwrap_or("-"));
+                    ui.label(if host.smb_open { "да" } else { "нет" });
+                    ui.label(if host.winrm_open { "да" } else { "нет" });
+                    if host.is_agent {
+                        ui.label(RichText::new("агент уже есть").color(Color32::GREEN));
+                    } else if host.smb_open {
+                        ui.label("можно установить");
+                    } else {
+                        ui.label(RichText::new("SMB закрыт").color(Color32::GRAY));
+                    }
+                    ui.end_row();
+                }
+            });
+        } else {
+            ui.label("Нажмите «Сканировать» — покажем все включённые ПК в подсети.");
+        }
+        ui.separator();
+
+        // Форма удалённой установки.
+        ui.heading("Удалённая установка агента");
+        ui.label(
+            "Учётные данные администратора на целевых ПК (например, общий локальный админ класса):",
+        );
+        ui.horizontal(|ui| {
+            ui.label("Пользователь:");
+            ui.add(TextEdit::singleline(&mut self.deploy_username).desired_width(160.0));
+            ui.label("Пароль:");
+            ui.add(
+                TextEdit::singleline(&mut self.deploy_password)
+                    .password(true)
+                    .desired_width(160.0),
+            );
+            let deploying = self
+                .deploy_state
+                .lock()
+                .map(|state| state.in_progress)
+                .unwrap_or(false);
+            let can_deploy =
+                !deploying && !self.deploy_selected.is_empty() && !self.deploy_password.is_empty();
+            if ui
+                .add_enabled(can_deploy, egui::Button::new("Установить агент"))
+                .clicked()
+            {
+                self.start_deploy();
+            }
+        });
+        ui.label(RichText::new("Логин формата .\\Administrator — локальная учётка целевого ПК; HOST\\user или DOMAIN\\user — тоже подходят. Пароль нигде не сохраняется.").color(Color32::GRAY).small());
+
+        // Результаты установки по хостам.
+        if let Ok(state) = self.deploy_state.lock() {
+            if !state.results.is_empty() {
+                ui.separator();
+                for (ip, status) in &state.results {
+                    ui.horizontal(|ui| {
+                        ui.monospace(ip.to_string());
+                        let colored = match status {
+                            crate::deploy::DeployStatus::Success(_) => {
+                                RichText::new(status.to_string()).color(Color32::GREEN)
+                            }
+                            crate::deploy::DeployStatus::Failed(_) => {
+                                RichText::new(status.to_string()).color(Color32::RED)
+                            }
+                            _ => RichText::new(status.to_string()).color(Color32::YELLOW),
+                        };
+                        ui.label(colored);
+                    });
+                }
+                if state.in_progress {
+                    ui.label("установка идёт...");
+                } else {
+                    ui.label(RichText::new("Готовые ПК появятся на вкладке «ПК» как «Ожидает одобрения» — подтвердите их там.").color(Color32::YELLOW));
+                }
+            }
+        }
+
+        if !crate::setup::has_embedded_agent() && crate::setup::agent_binary_bytes().is_none() {
+            ui.separator();
+            ui.label(RichText::new("Внимание: agent.exe не найден ни внутри сервера, ни рядом с ним. Положите fleetcontrol-agent.exe рядом с server.exe или пересоберите scripts\\build-release.ps1.").color(Color32::RED));
+        }
+    }
+
+    fn start_deploy(&mut self) {
+        let Some(agent_binary) = crate::setup::agent_binary_bytes() else {
+            self.status_message = "agent.exe не найден: положите его рядом с server.exe".into();
+            return;
+        };
+        // Адрес сервера для агентов — основной IP этой машины + порт из конфига.
+        let Some(ip) = crate::discovery::primary_ipv4() else {
+            self.status_message = "Не удалось определить локальный IP сервера".into();
+            return;
+        };
+        let server_address = format!("{}:{}", ip, self.config.server.port);
+        let install_key = self
+            .network
+            .install_key
+            .read()
+            .map(|key| key.clone())
+            .unwrap_or_default();
+        // Сертификат сервера для строгого pinning с первого подключения.
+        let cert_pem = self
+            .config_path
+            .parent()
+            .map(|dir| dir.join("server-cert.pem"))
+            .and_then(|path| std::fs::read(&path).ok())
+            .or_else(|| {
+                std::fs::read(std::path::Path::new(crate::setup::DATA_DIR).join("server-cert.pem"))
+                    .ok()
+            })
+            .unwrap_or_default();
+        let hosts: Vec<_> = self.deploy_selected.iter().copied().collect();
+        let params = crate::deploy::DeployParams {
+            hosts,
+            username: self.deploy_username.trim().to_string(),
+            password: self.deploy_password.clone(),
+            server_address,
+            install_key,
+            server_cert_pem: cert_pem,
+        };
+        crate::deploy::deploy_agents(self.deploy_state.clone(), params, agent_binary);
+        self.status_message = "Удалённая установка запущена".into();
+    }
+
     fn settings_tab(&mut self, ui: &mut egui::Ui) {
         ui.heading("Настройки сервера");
         ui.label(format!("Файл конфигурации: {}", self.config_path.display()));
@@ -1059,6 +1292,7 @@ impl eframe::App for FleetControlApp {
         self.top_panel(ctx);
         egui::CentralPanel::default().show(ctx, |ui| match self.tab {
             Tab::Computers => self.computers_tab(ui),
+            Tab::Network => self.network_tab(ui),
             Tab::Files => self.files_tab(ui),
             Tab::Bat => self.bat_tab(ui),
             Tab::Console => self.console_tab(ui),

@@ -1,0 +1,308 @@
+use std::net::Ipv4Addr;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+/// Статус удалённой установки на один хост — UI показывает построчно.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeployStatus {
+    Pending,
+    Working(String),
+    Success(String),
+    Failed(String),
+}
+
+impl std::fmt::Display for DeployStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Pending => write!(f, "в очереди"),
+            Self::Working(step) => write!(f, "{step}"),
+            Self::Success(msg) => write!(f, "готово: {msg}"),
+            Self::Failed(msg) => write!(f, "ошибка: {msg}"),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct DeployState {
+    pub in_progress: bool,
+    pub results: Vec<(Ipv4Addr, DeployStatus)>,
+}
+
+pub type SharedDeploy = Arc<Mutex<DeployState>>;
+
+pub struct DeployParams {
+    pub hosts: Vec<Ipv4Addr>,
+    pub username: String,
+    pub password: String,
+    pub server_address: String,
+    pub install_key: String,
+    pub server_cert_pem: Vec<u8>,
+}
+
+fn set_status(state: &SharedDeploy, ip: Ipv4Addr, status: DeployStatus) {
+    if let Ok(mut guard) = state.lock() {
+        if let Some(entry) = guard.results.iter_mut().find(|(host, _)| *host == ip) {
+            entry.1 = status;
+        }
+    }
+}
+
+/// Запускает удалённую установку агента на выбранные хосты в фоновом потоке.
+///
+/// Механика — только штатные инструменты Windows: `net use` открывает доступ к
+/// административному ресурсу C$, файлы пишутся по UNC-пути, а служба создаётся
+/// через `sc.exe \\host`, который умеет работать с удалённым Service Control Manager.
+/// Требования к целевому ПК: включённый "File and Printer Sharing"/админресурсы и
+/// учётная запись с правами администратора на той машине.
+pub fn deploy_agents(state: SharedDeploy, params: DeployParams, agent_binary: Vec<u8>) {
+    {
+        let mut guard = match state.lock() {
+            Ok(guard) => guard,
+            Err(_) => return,
+        };
+        guard.in_progress = true;
+        guard.results = params
+            .hosts
+            .iter()
+            .map(|ip| (*ip, DeployStatus::Pending))
+            .collect();
+    }
+    std::thread::spawn(move || {
+        for ip in &params.hosts {
+            let result = deploy_one(*ip, &params, &agent_binary, &state);
+            match result {
+                Ok(msg) => set_status(&state, *ip, DeployStatus::Success(msg)),
+                Err(msg) => set_status(&state, *ip, DeployStatus::Failed(msg)),
+            }
+        }
+        if let Ok(mut guard) = state.lock() {
+            guard.in_progress = false;
+        }
+    });
+}
+
+fn deploy_one(
+    ip: Ipv4Addr,
+    params: &DeployParams,
+    agent_binary: &[u8],
+    state: &SharedDeploy,
+) -> Result<String, String> {
+    let step = |text: &str| set_status(state, ip, DeployStatus::Working(text.into()));
+
+    step("подключение к административному ресурсу");
+    let share = format!(r"\\{ip}\C$");
+    // net use с паролем в командной строке: в LAN-админке приемлемо, но не логируем его.
+    let net_use = run_hidden(
+        "net",
+        &[
+            "use".into(),
+            share.clone(),
+            params.password.clone(),
+            format!("/user:{}", params.username),
+        ],
+    );
+    if !net_use.status.success() {
+        return Err(format!(
+            "net use не удался: неверные учётные данные или нет доступа к C$ ({})",
+            tail(&net_use.stderr)
+        ));
+    }
+    // Гарантированно освобождаем SMB-сессию в конце, даже при ошибках ниже.
+    let cleanup = scopeguard_net_use(share.clone());
+    let result = deploy_one_inner(ip, params, agent_binary, &step);
+    drop(cleanup);
+    result
+}
+
+fn deploy_one_inner(
+    ip: Ipv4Addr,
+    params: &DeployParams,
+    agent_binary: &[u8],
+    step: &dyn Fn(&str),
+) -> Result<String, String> {
+    let program_files = PathBuf::from(format!(r"\\{ip}\C$\Program Files\FleetControl"));
+    let data_dir = PathBuf::from(format!(r"\\{ip}\C$\ProgramData\FleetControl"));
+
+    step("создание каталогов");
+    std::fs::create_dir_all(&program_files).map_err(|e| format!("каталог Program Files: {e}"))?;
+    std::fs::create_dir_all(data_dir.join("files"))
+        .map_err(|e| format!("каталог ProgramData: {e}"))?;
+    std::fs::create_dir_all(data_dir.join("logs")).ok();
+
+    step("копирование agent.exe");
+    std::fs::write(program_files.join("agent.exe"), agent_binary)
+        .map_err(|e| format!("запись agent.exe: {e}"))?;
+
+    step("запись конфигурации и сертификата");
+    let config = render_agent_config(params, ip);
+    std::fs::write(data_dir.join("agent.toml"), config)
+        .map_err(|e| format!("запись agent.toml: {e}"))?;
+    if !params.server_cert_pem.is_empty() {
+        std::fs::write(data_dir.join("server-cert.pem"), &params.server_cert_pem)
+            .map_err(|e| format!("запись server-cert.pem: {e}"))?;
+    }
+
+    // Пересоздаём службу: stop/delete игнорируют отсутствие службы.
+    step("регистрация службы");
+    let host = format!("{ip}");
+    let _ = run_hidden(
+        "sc.exe",
+        &[host.clone(), "stop".into(), "FleetControlAgent".into()],
+    );
+    std::thread::sleep(std::time::Duration::from_millis(700));
+    let _ = run_hidden(
+        "sc.exe",
+        &[host.clone(), "delete".into(), "FleetControlAgent".into()],
+    );
+    let bin_path =
+        "\"C:\\Program Files\\FleetControl\\agent.exe\" --service --config \"C:\\ProgramData\\FleetControl\\agent.toml\"";
+    let create = run_hidden(
+        "sc.exe",
+        &[
+            host.clone(),
+            "create".into(),
+            "FleetControlAgent".into(),
+            format!("binPath= {bin_path}"),
+            "start= auto".into(),
+            "obj= LocalSystem".into(),
+        ],
+    );
+    if !create.status.success() {
+        return Err(format!(
+            "sc create не удался: {}. Проверьте доступ к Service Control Manager (порты 445/135)",
+            tail(&create.stderr)
+        ));
+    }
+    let _ = run_hidden(
+        "sc.exe",
+        &[
+            host.clone(),
+            "failure".into(),
+            "FleetControlAgent".into(),
+            "reset= 86400".into(),
+            "actions= restart/60000/restart/60000/restart/60000".into(),
+        ],
+    );
+
+    step("запуск службы");
+    let start = run_hidden(
+        "sc.exe",
+        &[host, "start".into(), "FleetControlAgent".into()],
+    );
+    if !start.status.success() {
+        return Err(format!(
+            "служба создана, но не запустилась: {}",
+            tail(&start.stderr)
+        ));
+    }
+    Ok("служба запущена; ПК появится в списке через несколько секунд".into())
+}
+
+fn scopeguard_net_use(share: String) -> impl Drop {
+    struct Guard(String);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = run_hidden(
+                "net",
+                &["use".into(), self.0.clone(), "/delete".into(), "/y".into()],
+            );
+        }
+    }
+    Guard(share)
+}
+
+struct CmdOutput {
+    status: std::process::ExitStatus,
+    stderr: String,
+}
+
+// return внутри cfg(windows)-блока намеренный: на Windows ветка завершает функцию,
+// а не-Windows ветка компилируется только на других платформах.
+#[allow(clippy::needless_return)]
+fn run_hidden(program: &str, args: &[String]) -> CmdOutput {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let output = std::process::Command::new(program)
+            .args(args)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+        return match output {
+            Ok(output) => CmdOutput {
+                status: output.status,
+                stderr: String::from_utf8_lossy(&output.stderr).into_owned()
+                    + &String::from_utf8_lossy(&output.stdout),
+            },
+            Err(error) => CmdOutput {
+                status: std::process::ExitStatus::default(),
+                stderr: error.to_string(),
+            },
+        };
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (program, args);
+        CmdOutput {
+            status: std::process::ExitStatus::default(),
+            stderr: "unsupported platform".into(),
+        }
+    }
+}
+
+fn tail(text: &str) -> String {
+    let trimmed = text.trim();
+    trimmed
+        .lines()
+        .last()
+        .unwrap_or(trimmed)
+        .chars()
+        .take(160)
+        .collect()
+}
+
+/// TOML конфигурации агента. Пути — с прямыми слэшами: Windows их принимает,
+/// а TOML не требует экранирования. Консоль включена сразу — это главный
+/// сценарий удалённого управления.
+fn render_agent_config(params: &DeployParams, ip: Ipv4Addr) -> String {
+    let _ = ip;
+    // ID намеренно пустой-шаблонный: агент при первом запуске сам подставит pc-<hostname>,
+    // если id начинается с "auto". Так каждая машина получит уникальное имя без ручной работы.
+    format!(
+        r#"[agent]
+id = "auto"
+server = "{server}"
+install_key = "{install_key}"
+reconnect_delay_sec = 5
+max_reconnect_delay_sec = 60
+heartbeat_interval_sec = 15
+dead_connection_timeout_sec = 45
+
+[files]
+storage_dir = "C:/ProgramData/FleetControl/files"
+allowed_dirs = ["C:/ProgramData/FleetControl/files"]
+max_file_size_mb = 2048
+allowed_extensions = [".bat", ".cmd", ".exe", ".msi", ".zip", ".ps1", ".txt", ".json", ".ini", ".cfg"]
+
+[execution]
+default_timeout_sec = 300
+max_timeout_sec = 1800
+max_output_bytes = 1048576
+create_no_window = true
+allow_executables = false
+
+[console]
+enabled = true
+default_shell = "cmd"
+allowed_shells = ["cmd", "powershell"]
+idle_timeout_sec = 300
+max_sessions = 2
+
+[logging]
+file = "C:/ProgramData/FleetControl/logs/agent.log"
+level = "info"
+"#,
+        server = params.server_address,
+        install_key = params.install_key,
+    )
+}
