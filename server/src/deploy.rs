@@ -144,7 +144,8 @@ fn deploy_one_inner(
 
     // Пересоздаём службу: stop/delete игнорируют отсутствие службы.
     step("регистрация службы");
-    let host = format!("{ip}");
+    // sc.exe требует сервер в формате \\host — голый IP он воспринимает как неверную команду и печатает справку.
+    let host = format!(r"\\{ip}");
     let _ = run_hidden(
         "sc.exe",
         &[host.clone(), "stop".into(), "FleetControlAgent".into()],
@@ -162,9 +163,13 @@ fn deploy_one_inner(
             host.clone(),
             "create".into(),
             "FleetControlAgent".into(),
-            format!("binPath= {bin_path}"),
-            "start= auto".into(),
-            "obj= LocalSystem".into(),
+            // binPath и значение — отдельные аргументы: проверенная форма, как в install-agent.ps1.
+            "binPath=".into(),
+            bin_path.into(),
+            "start=".into(),
+            "auto".into(),
+            "obj=".into(),
+            "LocalSystem".into(),
         ],
     );
     if !create.status.success() {
@@ -179,8 +184,10 @@ fn deploy_one_inner(
             host.clone(),
             "failure".into(),
             "FleetControlAgent".into(),
-            "reset= 86400".into(),
-            "actions= restart/60000/restart/60000/restart/60000".into(),
+            "reset=".into(),
+            "86400".into(),
+            "actions=".into(),
+            "restart/60000/restart/60000/restart/60000".into(),
         ],
     );
 
@@ -231,8 +238,9 @@ fn run_hidden(program: &str, args: &[String]) -> CmdOutput {
         return match output {
             Ok(output) => CmdOutput {
                 status: output.status,
-                stderr: String::from_utf8_lossy(&output.stderr).into_owned()
-                    + &String::from_utf8_lossy(&output.stdout),
+                // Консольные утилиты Windows выводят в OEM-кодировке (CP866 для русских
+                // систем), а не UTF-8 — декодируем правильно, иначе ошибки нечитаемы.
+                stderr: decode_console_output(&output.stderr) + &decode_console_output(&output.stdout),
             },
             Err(error) => CmdOutput {
                 status: std::process::ExitStatus::default(),
@@ -250,15 +258,31 @@ fn run_hidden(program: &str, args: &[String]) -> CmdOutput {
     }
 }
 
+/// Декодирует вывод консольной утилиты: пробуем UTF-8, затем CP866.
+fn decode_console_output(bytes: &[u8]) -> String {
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return text.to_string();
+    }
+    let (decoded, _, _) = encoding_rs::IBM866.decode(bytes);
+    decoded.into_owned()
+}
+
+/// Извлекает осмысленную часть вывода утилиты: sc.exe при синтаксической ошибке
+/// печатает всю справку, где последняя строка — пример про NDIS, а не причина сбоя.
+/// Поэтому отсекаем usage-блок и берём первые содержательные строки.
 fn tail(text: &str) -> String {
-    let trimmed = text.trim();
-    trimmed
+    let cut = text.split("Examples:").next().unwrap_or(text);
+    let meaningful: Vec<&str> = cut
         .lines()
-        .last()
-        .unwrap_or(trimmed)
-        .chars()
-        .take(160)
-        .collect()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with("SYNTAX") && !line.starts_with("sc.exe"))
+        .collect();
+    let joined = if meaningful.is_empty() {
+        text.trim().to_string()
+    } else {
+        meaningful.join(" | ")
+    };
+    joined.chars().take(200).collect()
 }
 
 /// TOML конфигурации агента. Пути — с прямыми слэшами: Windows их принимает,

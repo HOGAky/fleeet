@@ -1401,6 +1401,7 @@ dependencies = [
  "dashmap",
  "dns-lookup",
  "eframe",
+ "encoding_rs",
  "fleetcontrol-shared",
  "futures-util",
  "hex",
