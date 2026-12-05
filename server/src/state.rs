@@ -15,6 +15,8 @@ pub struct UiState {
     pub operations: Vec<OperationEntry>,
     pub console_sessions: HashMap<String, ConsoleSessionUi>,
     pub transfer_progress: HashMap<String, TransferProgress>,
+    /// Сообщения автоустановки первого запуска — показываются в UI один раз.
+    pub setup_messages: Vec<String>,
 }
 
 #[derive(Debug, Clone)]

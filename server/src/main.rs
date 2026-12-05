@@ -1,8 +1,11 @@
 mod config;
+mod deploy;
+mod discovery;
 mod journal;
 mod net;
 mod ops;
 mod registry;
+mod setup;
 mod state;
 mod tls;
 mod ui;
@@ -40,6 +43,16 @@ struct Args {
 
 fn main() -> Result<()> {
     let args = Args::parse();
+    // Самоустановка при первом запуске release-бинарника: копирование в Program Files,
+    // правило брандмауэра, автозапуск. В dev-режиме (debug-сборка с локальным server.toml) пропускаем.
+    let mut setup_messages: Vec<String> = Vec::new();
+    if args.config.is_none() && !cfg!(debug_assertions) {
+        let default_data_config = std::path::Path::new(crate::setup::DATA_DIR).join("server.toml");
+        if !default_data_config.exists() {
+            let report = crate::setup::auto_install();
+            setup_messages = report.messages;
+        }
+    }
     let config_path = args.config.unwrap_or_else(default_config_path);
     let config = Arc::new(load_or_create(&config_path)?);
     let _log_guard = init_logging(&config);
@@ -156,6 +169,9 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
+    if let Ok(mut state) = ui.write() {
+        state.setup_messages = setup_messages;
+    }
     let app = FleetControlApp::new(ui, network, config, config_path, runtime);
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
