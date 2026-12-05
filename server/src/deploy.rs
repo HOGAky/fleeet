@@ -240,7 +240,8 @@ fn run_hidden(program: &str, args: &[String]) -> CmdOutput {
                 status: output.status,
                 // Консольные утилиты Windows выводят в OEM-кодировке (CP866 для русских
                 // систем), а не UTF-8 — декодируем правильно, иначе ошибки нечитаемы.
-                stderr: decode_console_output(&output.stderr) + &decode_console_output(&output.stdout),
+                stderr: decode_console_output(&output.stderr)
+                    + &decode_console_output(&output.stdout),
             },
             Err(error) => CmdOutput {
                 status: std::process::ExitStatus::default(),
@@ -275,7 +276,9 @@ fn tail(text: &str) -> String {
     let meaningful: Vec<&str> = cut
         .lines()
         .map(str::trim)
-        .filter(|line| !line.is_empty() && !line.starts_with("SYNTAX") && !line.starts_with("sc.exe"))
+        .filter(|line| {
+            !line.is_empty() && !line.starts_with("SYNTAX") && !line.starts_with("sc.exe")
+        })
         .collect();
     let joined = if meaningful.is_empty() {
         text.trim().to_string()
@@ -288,8 +291,17 @@ fn tail(text: &str) -> String {
 /// TOML конфигурации агента. Пути — с прямыми слэшами: Windows их принимает,
 /// а TOML не требует экранирования. Консоль включена сразу — это главный
 /// сценарий удалённого управления.
+/// Публичная обёртка для экспорта установщика из UI.
+pub fn render_agent_config_public(server_address: &str, install_key: &str) -> String {
+    render_agent_config_text(server_address, install_key)
+}
+
 fn render_agent_config(params: &DeployParams, ip: Ipv4Addr) -> String {
     let _ = ip;
+    render_agent_config_text(&params.server_address, &params.install_key)
+}
+
+fn render_agent_config_text(server_address: &str, install_key: &str) -> String {
     // ID намеренно пустой-шаблонный: агент при первом запуске сам подставит pc-<hostname>,
     // если id начинается с "auto". Так каждая машина получит уникальное имя без ручной работы.
     format!(
@@ -326,7 +338,7 @@ max_sessions = 2
 file = "C:/ProgramData/FleetControl/logs/agent.log"
 level = "info"
 "#,
-        server = params.server_address,
-        install_key = params.install_key,
+        server = server_address,
+        install_key = install_key,
     )
 }
