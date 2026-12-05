@@ -1272,23 +1272,35 @@ impl FleetControlApp {
             .unwrap_or_default();
 
         let config_text = crate::deploy::render_agent_config_public(&server_address, &install_key);
-        let writes = [
-            ("agent.exe", agent_binary.as_slice()),
-            ("agent.toml", config_text.as_bytes()),
-            ("server-cert.pem", cert_pem.as_slice()),
-            ("install.bat", crate::installer::INSTALLER_BAT.as_bytes()),
+        let files = crate::installer::InstallerFiles {
+            agent_exe: agent_binary,
+            agent_toml: config_text.clone(),
+            server_cert_pem: cert_pem.clone(),
+            install_bat: crate::installer::INSTALLER_BAT,
+        };
+        // Один самоустанавливающийся exe + комплект отдельных файлов как запасной вариант.
+        let bundle = files.bundle_exe();
+        let writes: Vec<(String, &[u8])> = vec![
+            ("fleetcontrol-setup.exe".to_string(), bundle.as_slice()),
+            ("agent.exe".to_string(), files.agent_exe.as_slice()),
+            ("agent.toml".to_string(), config_text.as_bytes()),
+            ("server-cert.pem".to_string(), cert_pem.as_slice()),
+            (
+                "install.bat".to_string(),
+                crate::installer::INSTALLER_BAT.as_bytes(),
+            ),
         ];
         for (name, content) in writes {
             if content.is_empty() {
                 continue;
             }
-            if let Err(error) = std::fs::write(target.join(name), content) {
+            if let Err(error) = std::fs::write(target.join(&name), content) {
                 self.status_message = format!("Не удалось записать {name}: {error}");
                 return;
             }
         }
         self.status_message = format!(
-            "Установщик выгружен в {}. Скопируйте папку на флешку; на каждом ПК запустите install.bat от имени администратора.",
+            "Установщик выгружен в {}. На каждом ПК — просто двойной клик по fleetcontrol-setup.exe и кнопка «Да».",
             target.display()
         );
     }

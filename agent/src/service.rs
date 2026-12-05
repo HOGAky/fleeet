@@ -11,6 +11,23 @@ pub fn install_service(current_exe: &Path) -> Result<()> {
     std::fs::create_dir_all(PROGRAM_DATA_DIR)?;
     std::fs::create_dir_all(r"C:\ProgramData\FleetControl\files")?;
     std::fs::create_dir_all(r"C:\ProgramData\FleetControl\logs")?;
+    // Если exe является самоустанавливающимся комплектом (сервер приклеил
+    // конфиг и сертификат в хвост) — выписываем их. Конфиг перезаписываем
+    // всегда: свежий установщик означает намерение привязаться к текущему
+    // серверу. Токен живёт в agent.token и не страдает.
+    if let Some(bundle) = crate::bundle::extract_bundle(current_exe) {
+        std::fs::write(
+            PathBuf::from(PROGRAM_DATA_DIR).join("agent.toml"),
+            &bundle.agent_toml,
+        )?;
+        if !bundle.server_cert_pem.is_empty() {
+            std::fs::write(
+                PathBuf::from(PROGRAM_DATA_DIR).join("server-cert.pem"),
+                &bundle.server_cert_pem,
+            )?;
+        }
+        println!("Bundle found: server config and certificate extracted");
+    }
     let target = PathBuf::from(INSTALL_DIR).join("agent.exe");
     std::fs::copy(current_exe, &target)?;
     let config_path = PathBuf::from(PROGRAM_DATA_DIR).join("agent.toml");

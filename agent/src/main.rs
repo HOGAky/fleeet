@@ -1,3 +1,4 @@
+mod bundle;
 mod config;
 mod console;
 mod encoding;
@@ -37,9 +38,30 @@ struct Args {
 
 fn main() -> Result<()> {
     let args = Args::parse();
-    if args.install {
+    // Двойной клик по fleetcontrol-setup.exe (без аргументов): если в хвост
+    // приклеен комплект — это установщик, а не запуск агента.
+    let bare_double_click = std::env::args_os().len() <= 1;
+    let is_bundle_installer = bare_double_click
+        && std::env::current_exe()
+            .ok()
+            .and_then(|exe| bundle::extract_bundle(&exe))
+            .is_some();
+    if args.install || is_bundle_installer {
+        if !bundle::is_elevated() {
+            // Двойной клик по установщику: перезапускаемся через UAC сами.
+            // При пустом пароле администратора UAC спрашивает только кнопку «Да».
+            if bundle::relaunch_elevated() {
+                return Ok(());
+            }
+            anyhow::bail!("Administrator rights required. Right click, Run as administrator.");
+        }
         let exe = std::env::current_exe()?;
-        return service::install_service(&exe);
+        let result = service::install_service(&exe);
+        // Даём прочитать результат перед закрытием консольного окна.
+        println!("Press Enter to close...");
+        let mut line = String::new();
+        let _ = std::io::stdin().read_line(&mut line);
+        return result;
     }
     if args.uninstall {
         return service::uninstall_service();

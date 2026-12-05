@@ -70,7 +70,7 @@ fn handle_connection(
             None,
             index_page().as_bytes(),
         ),
-        "/agent.exe" | "/agent.toml" | "/server-cert.pem" | "/install.bat" => {
+        "/install.exe" | "/agent.exe" | "/agent.toml" | "/server-cert.pem" | "/install.bat" => {
             let files = match share.build_files() {
                 Some(files) => files,
                 None => {
@@ -83,6 +83,16 @@ fn handle_connection(
                     );
                 }
             };
+            if path == "/install.exe" {
+                // Один самоустанавливающийся файл: двойной клик — и всё.
+                return respond(
+                    &mut stream,
+                    200,
+                    "application/octet-stream",
+                    Some("fleetcontrol-setup.exe"),
+                    &files.bundle_exe(),
+                );
+            }
             let filename = &path[1..];
             let body: &[u8] = match path {
                 "/agent.exe" => &files.agent_exe,
@@ -134,17 +144,19 @@ fn index_page() -> String {
 <body style="font-family:sans-serif;max-width:640px;margin:40px auto">
 <h1>Установка агента FleetControl</h1>
 <ol>
-<li>Скачайте все четыре файла (они попадут в папку «Загрузки», в одно место):
+<li><a href="/install.exe" style="font-size:1.4em"><b>Скачать fleetcontrol-setup.exe</b></a></li>
+<li>Запустите скачанный файл двойным кликом.</li>
+<li>Подтвердите кнопкой «Да» в окне контроля учётных записей.</li>
+<li>Дождитесь надписи об установке — компьютер появится в панели управления через несколько секунд.</li>
+</ol>
+<p>Один файл — всё включено. Если браузер предупредит о неизвестном издателе, выберите «Сохранить».</p>
+<details><summary>Отдельные файлы (для ручной установки, не нужно обычно)</summary>
 <ul>
 <li><a href="/install.bat">install.bat</a></li>
 <li><a href="/agent.exe">agent.exe</a></li>
 <li><a href="/agent.toml">agent.toml</a></li>
 <li><a href="/server-cert.pem">server-cert.pem</a></li>
-</ul></li>
-<li>Откройте папку «Загрузки», нажмите на <b>install.bat</b> правой кнопкой и выберите «Запуск от имени администратора».</li>
-<li>Дождитесь надписи «Done» — компьютер появится в панели управления.</li>
-</ol>
-<p>Все четыре файла должны лежать в одной папке — install.bat ищет их рядом с собой.</p>
+</ul></details>
 </body>
 </html>"#
         .to_string()

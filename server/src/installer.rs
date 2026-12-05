@@ -35,12 +35,33 @@ echo If not, check C:\ProgramData\FleetControl\logs\agent.log
 pause
 "#;
 
+/// Магия хвоста комплекта — должна совпадать с agent::bundle::BUNDLE_MAGIC.
+const BUNDLE_MAGIC: &[u8; 8] = b"FCINST01";
+
 /// Готовый набор файлов установщика, собранный в памяти.
 pub struct InstallerFiles {
     pub agent_exe: Vec<u8>,
     pub agent_toml: String,
     pub server_cert_pem: Vec<u8>,
     pub install_bat: &'static str,
+}
+
+impl InstallerFiles {
+    /// Один самоустанавливающийся exe: бинарник агента с приклеенными в хвост
+    /// конфигом и сертификатом. PE допускает overlay-данные, агент при запуске
+    /// с --install распознаёт хвост и распаковывает всё сам.
+    pub fn bundle_exe(&self) -> Vec<u8> {
+        let toml = self.agent_toml.as_bytes();
+        let cert = &self.server_cert_pem;
+        let mut out = Vec::with_capacity(self.agent_exe.len() + toml.len() + cert.len() + 16);
+        out.extend_from_slice(&self.agent_exe);
+        out.extend_from_slice(toml);
+        out.extend_from_slice(cert);
+        out.extend_from_slice(&(toml.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(cert.len() as u32).to_le_bytes());
+        out.extend_from_slice(BUNDLE_MAGIC);
+        out
+    }
 }
 
 /// Собирает комплект из встроенного/рядом лежащего agent.exe, адреса сервера,
