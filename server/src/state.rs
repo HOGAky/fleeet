@@ -180,7 +180,9 @@ impl UiState {
 
     pub fn append_console_output(&mut self, session_id: &str, data: &str) {
         if let Some(session) = self.console_sessions.get_mut(session_id) {
-            session.output.push_str(&strip_ansi_codes(data));
+            session
+                .output
+                .push_str(&normalize_console_text(&strip_ansi_codes(data)));
             const MAX_CONSOLE_OUTPUT: usize = 512 * 1024;
             if session.output.len() > MAX_CONSOLE_OUTPUT {
                 let mut start = session.output.len() - MAX_CONSOLE_OUTPUT;
@@ -191,6 +193,14 @@ impl UiState {
             }
         }
     }
+}
+
+/// ConPTY выдаёт Windows-переводы строк CRLF, а egui ждёт LF: без нормализации
+/// строки либо склеиваются, либо удваиваются. Одиночный CR (возврат каретки для
+/// перерисовки строки) заменяем на LF — перерисовку в текстовом виджете всё равно
+/// не воспроизвести, а склейка хуже.
+fn normalize_console_text(input: &str) -> String {
+    input.replace("\r\n", "\n").replace('\r', "\n")
 }
 
 fn strip_ansi_codes(input: &str) -> String {

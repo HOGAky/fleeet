@@ -61,7 +61,8 @@ pub struct FleetControlApp {
     bat_timeout: u64,
     bat_send_first: bool,
 
-    console_agent: String,
+    console_targets: std::collections::BTreeSet<String>,
+    console_broadcast: bool,
     console_shell: String,
     console_input: String,
     active_console_session: Option<String>,
@@ -125,7 +126,8 @@ impl FleetControlApp {
             bat_arguments: String::new(),
             bat_timeout: default_timeout,
             bat_send_first: true,
-            console_agent: String::new(),
+            console_targets: Default::default(),
+            console_broadcast: false,
             console_shell: "cmd".into(),
             console_input: String::new(),
             active_console_session: None,
@@ -343,7 +345,7 @@ impl FleetControlApp {
                                     self.tab = Tab::Bat;
                                 }
                                 if ui.small_button("Консоль").clicked() {
-                                    self.console_agent = agent.agent_id.clone();
+                                    self.console_targets.insert(agent.agent_id.clone());
                                     self.tab = Tab::Console;
                                 }
                             } else if agent.mac_address.is_some()
@@ -748,21 +750,35 @@ impl FleetControlApp {
         let agents = self.snapshot_agents();
         ui.heading("Удалённая консоль");
         ui.horizontal(|ui| {
-            egui::ComboBox::from_label("ПК")
-                .selected_text(if self.console_agent.is_empty() {
-                    "Выберите ПК"
-                } else {
-                    &self.console_agent
-                })
-                .show_ui(ui, |ui| {
-                    for agent in agents.iter().filter(|agent| agent.online) {
-                        ui.selectable_value(
-                            &mut self.console_agent,
-                            agent.agent_id.clone(),
+            // Мультивыбор ПК: консоль открывается сразу на нескольких машинах.
+            let selected_count = self.console_targets.len();
+            let button_text = if selected_count == 0 {
+                "Выберите ПК".to_string()
+            } else {
+                format!("ПК выбрано: {selected_count}")
+            };
+            ui.menu_button(button_text, |ui| {
+                let online: Vec<_> = agents.iter().filter(|agent| agent.online).collect();
+                if online.is_empty() {
+                    ui.label("Нет ПК онлайн");
+                }
+                for agent in online {
+                    let mut checked = self.console_targets.contains(&agent.agent_id);
+                    if ui
+                        .checkbox(
+                            &mut checked,
                             format!("{} ({})", agent.agent_id, agent.hostname),
-                        );
+                        )
+                        .changed()
+                    {
+                        if checked {
+                            self.console_targets.insert(agent.agent_id.clone());
+                        } else {
+                            self.console_targets.remove(&agent.agent_id);
+                        }
                     }
-                });
+                }
+            });
             egui::ComboBox::from_label("Оболочка")
                 .selected_text(&self.console_shell)
                 .show_ui(ui, |ui| {
@@ -779,19 +795,36 @@ impl FleetControlApp {
                     );
                 });
             if ui.button("Подключиться").clicked() {
-                if self.console_agent.is_empty() {
+                if self.console_targets.is_empty() {
                     self.status_message = "Выберите ПК".into();
                 } else {
-                    let tx = self.console_tx.clone();
-                    let network = self.network.clone();
-                    let agent = self.console_agent.clone();
-                    let shell = self.console_shell.clone();
-                    self.runtime.spawn(async move {
-                        let result = open_console(network, agent, shell)
-                            .await
-                            .map_err(|error| error.to_string());
-                        let _ = tx.send(result);
-                    });
+                    // Машины с уже активной консолью не дублируем.
+                    let busy: std::collections::HashSet<String> = self
+                        .shared
+                        .read()
+                        .map(|state| {
+                            state
+                                .console_sessions
+                                .values()
+                                .filter(|session| session.active)
+                                .map(|session| session.agent_id.clone())
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    for target in self.console_targets.clone() {
+                        if busy.contains(&target) {
+                            continue;
+                        }
+                        let tx = self.console_tx.clone();
+                        let network = self.network.clone();
+                        let shell = self.console_shell.clone();
+                        self.runtime.spawn(async move {
+                            let result = open_console(network, target, shell)
+                                .await
+                                .map_err(|error| error.to_string());
+                            let _ = tx.send(result);
+                        });
+                    }
                 }
             }
             if ui.button("Отключиться").clicked() {
@@ -802,46 +835,84 @@ impl FleetControlApp {
                     });
                 }
             }
+            ui.checkbox(&mut self.console_broadcast, "Команда всем активным");
         });
 
-        let sessions = self
+        let mut sessions = self
             .shared
             .read()
             .map(|state| state.console_sessions.values().cloned().collect::<Vec<_>>())
             .unwrap_or_default();
+        sessions.sort_by_key(|session| std::cmp::Reverse(session.opened_at));
         if !sessions.is_empty() {
-            ui.horizontal_wrapped(|ui| {
+            ui.horizontal(|ui| {
                 ui.label("Сессии:");
-                for session in &sessions {
-                    let text = format!(
-                        "{} → {} {} {} ({})",
-                        session.session_id,
-                        session.agent_id,
-                        session.shell,
-                        format_local_time(session.opened_at, "%H:%M:%S"),
-                        if session.active { "active" } else { "closed" }
-                    );
-                    if ui
-                        .selectable_label(
-                            self.active_console_session.as_deref() == Some(&session.session_id),
-                            text,
-                        )
-                        .clicked()
-                    {
-                        self.active_console_session = Some(session.session_id.clone());
-                    }
-                    if session.active && ui.small_button("Закрыть").clicked() {
-                        if self.active_console_session.as_deref() == Some(&session.session_id) {
-                            self.active_console_session = None;
-                        }
-                        let network = self.network.clone();
-                        let session_id = session.session_id.clone();
-                        self.runtime.spawn(async move {
-                            let _ = close_console(&network, &session_id).await;
-                        });
+                if ui.small_button("Очистить закрытые").clicked() {
+                    let removed_active = if let Ok(mut state) = self.shared.write() {
+                        let active_before: Vec<String> = state
+                            .console_sessions
+                            .values()
+                            .filter(|session| session.active)
+                            .map(|session| session.session_id.clone())
+                            .collect();
+                        state.console_sessions.retain(|_, session| session.active);
+                        self.active_console_session
+                            .as_ref()
+                            .is_some_and(|id| !active_before.iter().any(|open| open == id))
+                    } else {
+                        false
+                    };
+                    if removed_active {
+                        self.active_console_session = None;
                     }
                 }
             });
+            egui::ScrollArea::vertical()
+                .max_height(110.0)
+                .show(ui, |ui| {
+                    for session in &sessions {
+                        ui.horizontal(|ui| {
+                            let (mark, color) = if session.active {
+                                ("\u{25cf}", Color32::GREEN)
+                            } else {
+                                ("\u{25cb}", Color32::GRAY)
+                            };
+                            ui.label(RichText::new(mark).color(color));
+                            let text = format!(
+                                "{} \u{00b7} {} \u{00b7} {}",
+                                session.agent_id,
+                                session.shell,
+                                format_local_time(session.opened_at, "%H:%M:%S")
+                            );
+                            if ui
+                                .selectable_label(
+                                    self.active_console_session.as_deref()
+                                        == Some(&session.session_id),
+                                    text,
+                                )
+                                .clicked()
+                            {
+                                self.active_console_session = Some(session.session_id.clone());
+                            }
+                            if ui.small_button("\u{2716}").clicked() {
+                                if session.active {
+                                    let network = self.network.clone();
+                                    let session_id = session.session_id.clone();
+                                    self.runtime.spawn(async move {
+                                        let _ = close_console(&network, &session_id).await;
+                                    });
+                                } else if let Ok(mut state) = self.shared.write() {
+                                    state.console_sessions.remove(&session.session_id);
+                                }
+                                if self.active_console_session.as_deref()
+                                    == Some(&session.session_id)
+                                {
+                                    self.active_console_session = None;
+                                }
+                            }
+                        });
+                    }
+                });
         }
 
         let output = self.active_console_session.as_ref().and_then(|session_id| {
@@ -874,16 +945,34 @@ impl FleetControlApp {
             let enter_pressed =
                 response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
             if ui.button("Отправить").clicked() || enter_pressed {
-                if let Some(session_id) = self.active_console_session.clone() {
+                let targets: Vec<String> = if self.console_broadcast {
+                    self.shared
+                        .read()
+                        .map(|state| {
+                            state
+                                .console_sessions
+                                .values()
+                                .filter(|session| session.active)
+                                .map(|session| session.session_id.clone())
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                } else {
+                    self.active_console_session.clone().into_iter().collect()
+                };
+                if !targets.is_empty() {
                     let mut data = self.console_input.clone();
                     self.console_input.clear();
                     if !data.ends_with("\r\n") {
                         data.push_str("\r\n");
                     }
-                    let network = self.network.clone();
-                    self.runtime.spawn(async move {
-                        let _ = send_console_input(&network, &session_id, data).await;
-                    });
+                    for session_id in targets {
+                        let network = self.network.clone();
+                        let data = data.clone();
+                        self.runtime.spawn(async move {
+                            let _ = send_console_input(&network, &session_id, data).await;
+                        });
+                    }
                 }
             }
         });
