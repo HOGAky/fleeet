@@ -1,0 +1,181 @@
+use anyhow::Result;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+pub const SERVICE_NAME: &str = "FleetControlAgent";
+pub const INSTALL_DIR: &str = r"C:\Program Files\FleetControl";
+pub const PROGRAM_DATA_DIR: &str = r"C:\ProgramData\FleetControl";
+
+pub fn install_service(current_exe: &Path) -> Result<()> {
+    std::fs::create_dir_all(INSTALL_DIR)?;
+    std::fs::create_dir_all(PROGRAM_DATA_DIR)?;
+    std::fs::create_dir_all(r"C:\ProgramData\FleetControl\files")?;
+    std::fs::create_dir_all(r"C:\ProgramData\FleetControl\logs")?;
+    let target = PathBuf::from(INSTALL_DIR).join("agent.exe");
+    std::fs::copy(current_exe, &target)?;
+    let config_path = PathBuf::from(PROGRAM_DATA_DIR).join("agent.toml");
+    if !config_path.exists() {
+        let config = crate::config::AgentConfig::default();
+        std::fs::write(&config_path, toml::to_string_pretty(&config)?)?;
+    }
+    let _ = Command::new("icacls")
+        .arg(&config_path)
+        .args(["/inheritance:r", "/grant", "*S-1-5-32-544:F", "*S-1-5-18:F"])
+        .output();
+    let bin_path = format!(
+        "\"{}\" --service --config \"{}\"",
+        target.display(),
+        config_path.display()
+    );
+    run_sc(&[
+        "create",
+        SERVICE_NAME,
+        "binPath=",
+        &bin_path,
+        "start=",
+        "auto",
+        "obj=",
+        "LocalSystem",
+    ])?;
+    run_sc(&[
+        "description",
+        SERVICE_NAME,
+        "Fleet Control remote management agent",
+    ])?;
+    run_sc(&[
+        "failure",
+        SERVICE_NAME,
+        "reset=",
+        "86400",
+        "actions=",
+        "restart/60000/restart/60000/restart/60000",
+    ])?;
+    run_sc(&["start", SERVICE_NAME])?;
+    println!("Служба {SERVICE_NAME} установлена и запущена");
+    Ok(())
+}
+
+pub fn uninstall_service() -> Result<()> {
+    let _ = run_sc(&["stop", SERVICE_NAME]);
+    run_sc(&["delete", SERVICE_NAME])?;
+    println!("Служба {SERVICE_NAME} удалена. Файлы в ProgramData и Program Files не удаляются автоматически.");
+    Ok(())
+}
+
+fn run_sc(args: &[&str]) -> Result<()> {
+    let output = Command::new("sc.exe").args(args).output()?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let stdout = crate::encoding::decode_console_output(&output.stdout);
+    let stderr = crate::encoding::decode_cp866(&output.stderr);
+    anyhow::bail!("sc {:?} failed: {}{}", args, stdout, stderr)
+}
+
+#[cfg(windows)]
+mod windows_service_impl {
+    use super::SERVICE_NAME;
+    use anyhow::Result;
+    use std::ffi::OsString;
+    use std::path::PathBuf;
+    use std::sync::{Arc, OnceLock};
+    use std::time::Duration;
+    use tokio::sync::watch;
+    use windows_service::service::{
+        ServiceControl, ServiceControlAccept, ServiceExitCode, ServiceState, ServiceStatus,
+        ServiceType,
+    };
+    use windows_service::service_control_handler::{self, ServiceControlHandlerResult};
+    use windows_service::service_dispatcher;
+
+    static SERVICE_CONFIG_PATH: OnceLock<PathBuf> = OnceLock::new();
+
+    windows_service::define_windows_service!(ffi_service_main, fleetcontrol_service_main);
+
+    pub fn run_as_service(config_path: PathBuf) -> Result<()> {
+        SERVICE_CONFIG_PATH
+            .set(config_path)
+            .map_err(|_| anyhow::anyhow!("service config path already initialized"))?;
+        service_dispatcher::start(SERVICE_NAME, ffi_service_main)?;
+        Ok(())
+    }
+
+    fn fleetcontrol_service_main(_arguments: Vec<OsString>) {
+        if let Err(error) = service_main_impl() {
+            tracing::error!(%error, "service failed");
+        }
+    }
+
+    fn service_main_impl() -> Result<()> {
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let event_handler = {
+            let stop_tx = stop_tx.clone();
+            move |control_event| -> ServiceControlHandlerResult {
+                match control_event {
+                    ServiceControl::Stop => {
+                        let _ = stop_tx.send(true);
+                        ServiceControlHandlerResult::NoError
+                    }
+                    ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
+                    _ => ServiceControlHandlerResult::NotImplemented,
+                }
+            }
+        };
+        let status_handle = service_control_handler::register(SERVICE_NAME, event_handler)?;
+        status_handle.set_service_status(ServiceStatus {
+            service_type: ServiceType::OWN_PROCESS,
+            current_state: ServiceState::StartPending,
+            controls_accepted: ServiceControlAccept::empty(),
+            exit_code: ServiceExitCode::Win32(0),
+            checkpoint: 1,
+            wait_hint: Duration::from_secs(10),
+            process_id: None,
+        })?;
+
+        let result = (|| -> Result<()> {
+            let config_path = SERVICE_CONFIG_PATH
+                .get()
+                .cloned()
+                .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData\FleetControl\agent.toml"));
+            let config = Arc::new(crate::config::load_or_create(&config_path)?);
+            status_handle.set_service_status(ServiceStatus {
+                service_type: ServiceType::OWN_PROCESS,
+                current_state: ServiceState::Running,
+                controls_accepted: ServiceControlAccept::STOP,
+                exit_code: ServiceExitCode::Win32(0),
+                checkpoint: 0,
+                wait_hint: Duration::default(),
+                process_id: None,
+            })?;
+
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .thread_name("fleetcontrol-agent")
+                .build()?;
+            let token_path = crate::config::token_file_path(&config_path);
+            runtime.block_on(crate::net::run_agent(config, token_path, stop_rx))
+        })();
+
+        if let Err(error) = &result {
+            tracing::error!(%error, "agent runtime stopped with error");
+        }
+        status_handle.set_service_status(ServiceStatus {
+            service_type: ServiceType::OWN_PROCESS,
+            current_state: ServiceState::Stopped,
+            controls_accepted: ServiceControlAccept::empty(),
+            exit_code: ServiceExitCode::Win32(if result.is_ok() { 0 } else { 1 }),
+            checkpoint: 0,
+            wait_hint: Duration::default(),
+            process_id: None,
+        })?;
+        result
+    }
+}
+
+#[cfg(windows)]
+pub use windows_service_impl::run_as_service;
+
+#[cfg(not(windows))]
+pub fn run_as_service(_config_path: PathBuf) -> Result<()> {
+    anyhow::bail!("Windows services are supported only on Windows")
+}

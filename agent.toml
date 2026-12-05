@@ -1,0 +1,29 @@
+[agent]
+id = "pc-test"
+server = "127.0.0.1:19000"
+token = "integration-test-token-32-characters"
+reconnect_delay_sec = 1
+max_reconnect_delay_sec = 5
+
+[files]
+storage_dir = "D:\\syscont\\testdata\\agent_files"
+allowed_dirs = ["D:\\syscont\\testdata\\agent_files"]
+max_file_size_mb = 2048
+allowed_extensions = [".bat", ".cmd", ".exe", ".msi", ".zip", ".ps1", ".txt", ".json", ".ini", ".cfg"]
+
+[execution]
+default_timeout_sec = 30
+max_timeout_sec = 1800
+max_output_bytes = 1048576
+create_no_window = true
+
+[console]
+enabled = true
+default_shell = "cmd"
+allowed_shells = ["cmd", "powershell", "pwsh"]
+idle_timeout_sec = 300
+max_sessions = 2
+
+[logging]
+file = "D:\\syscont\\testdata\\logs\\agent.log"
+level = "debug"

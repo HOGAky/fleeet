@@ -1,0 +1,33 @@
+[server]
+bind_address = "127.0.0.1"
+port = 19000
+max_agents = 200
+max_concurrent_transfers = 20
+chunk_size_bytes = 65536
+max_message_bytes = 8388608
+
+[files]
+storage_dir = "D:\\syscont\\testdata\\server_files"
+max_file_size_mb = 2048
+
+[security]
+install_key = "fkc_install_integration-test-key-32chars00000000000000000000000000"
+allow_auto_approve = false
+agent_token = "integration-test-token-32-characters"
+allowed_file_dirs = ["D:\\syscont\\testdata\\agent_files"]
+allowed_extensions = [".bat", ".cmd", ".exe", ".msi", ".zip", ".ps1", ".txt", ".json", ".ini", ".cfg"]
+
+[execution]
+default_timeout_sec = 30
+max_timeout_sec = 1800
+max_output_bytes = 1048576
+
+[console]
+enabled = true
+max_sessions = 20
+idle_timeout_sec = 300
+
+[logging]
+file = "D:\\syscont\\testdata\\logs\\server.log"
+level = "info"
+journal_file = "D:\\syscont\\testdata\\fleetcontrol-journal.db"
