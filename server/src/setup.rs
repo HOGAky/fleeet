@@ -114,40 +114,17 @@ pub fn auto_install() -> SetupReport {
         }
     }
 
-    // Брандмауэр: удаляем старое правило (игнорируя отсутствие) и создаём заново.
-    let _ = std::process::Command::new("netsh")
-        .args([
-            "advfirewall",
-            "firewall",
-            "delete",
-            "rule",
-            "name=FleetControl Server 9000",
-        ])
-        .output();
-    let firewall = std::process::Command::new("netsh")
-        .args([
-            "advfirewall",
-            "firewall",
-            "add",
-            "rule",
-            "name=FleetControl Server 9000",
-            "dir=in",
-            "action=allow",
-            "protocol=TCP",
-            "localport=9000",
-            "profile=domain,private",
-        ])
-        .output();
-    match firewall {
-        Ok(output) if output.status.success() => {
-            report
-                .messages
-                .push("Порт 9000 открыт в брандмауэре (Domain/Private)".into());
-        }
-        _ => report
+    // Брандмауэр: порты сервера агентов и HTTP-раздачи установщика.
+    if ensure_firewall_rule("FleetControl Server 9000", 9000) {
+        report
             .messages
-            .push("Не удалось открыть порт 9000 — откройте вручную".into()),
+            .push("Порт 9000 открыт в брандмауэре (Domain/Private)".into());
+    } else {
+        report
+            .messages
+            .push("Не удалось открыть порт 9000 — откройте вручную".into());
     }
+    ensure_firewall_rule("FleetControl Installer", 9001);
 
     // Автозапуск GUI сервера при входе администратора.
     let task = std::process::Command::new("schtasks")
@@ -172,4 +149,34 @@ pub fn auto_install() -> SetupReport {
 
     report.installed_fresh = true;
     report
+}
+
+/// Идемпотентно создаёт правило брандмауэра для входящего TCP-порта.
+/// Требует прав администратора; при их отсутствии тихо возвращает false.
+pub fn ensure_firewall_rule(rule_name: &str, port: u16) -> bool {
+    let _ = std::process::Command::new("netsh")
+        .args([
+            "advfirewall",
+            "firewall",
+            "delete",
+            "rule",
+            &format!("name={rule_name}"),
+        ])
+        .output();
+    std::process::Command::new("netsh")
+        .args([
+            "advfirewall",
+            "firewall",
+            "add",
+            "rule",
+            &format!("name={rule_name}"),
+            "dir=in",
+            "action=allow",
+            "protocol=TCP",
+            &format!("localport={port}"),
+            "profile=domain,private",
+        ])
+        .output()
+        .map(|output| output.status.success())
+        .unwrap_or(false)
 }

@@ -1119,6 +1119,17 @@ impl FleetControlApp {
         ui.separator();
         ui.heading("Установка вручную (флешка)");
         ui.label("Если сетевой вход не работает — выгрузите папку установщика, скопируйте на флешку и запустите install.bat на каждом ПК (правой кнопкой — «от имени администратора»). Пароли не нужны.");
+        if let Some(ip) = crate::discovery::primary_ipv4() {
+            let url = format!("http://{}:{}", ip, self.config.server.port + 1);
+            ui.horizontal(|ui| {
+                ui.label("Без флешки: на целевом ПК откройте в браузере");
+                ui.monospace(&url);
+                if ui.button("Копировать").clicked() {
+                    ui.ctx().copy_text(url.clone());
+                }
+            });
+            ui.label("скачайте все четыре файла в одну папку и запустите install.bat от имени администратора.");
+        }
         if ui.button("Экспортировать установщик в папку...").clicked()
         {
             self.export_installer();
@@ -1176,7 +1187,7 @@ impl FleetControlApp {
             ("agent.exe", agent_binary.as_slice()),
             ("agent.toml", config_text.as_bytes()),
             ("server-cert.pem", cert_pem.as_slice()),
-            ("install.bat", INSTALLER_BAT.as_bytes()),
+            ("install.bat", crate::installer::INSTALLER_BAT.as_bytes()),
         ];
         for (name, content) in writes {
             if content.is_empty() {
@@ -1532,36 +1543,6 @@ fn mask_secret(secret: &str) -> String {
     let suffix: String = secret.chars().skip(length.saturating_sub(4)).collect();
     format!("{prefix}********{suffix}")
 }
-
-/// Установщик агента для ручного развёртывания: копирует файлы, создаёт и запускает службу.
-/// Только ASCII: bat-файлы с кириллицей ломаются от кодировок. Самоповышение прав через PowerShell.
-const INSTALLER_BAT: &str = r#"@echo off
-rem FleetControl Agent installer - run as administrator (right click, Run as administrator)
-net session >nul 2>&1
-if %errorlevel% neq 0 (
-    echo Requesting administrator rights...
-    powershell -Command "Start-Process '%~f0' -Verb RunAs"
-    exit /b
-)
-echo Installing FleetControl Agent...
-mkdir "C:\Program Files\FleetControl" 2>nul
-mkdir "C:\ProgramData\FleetControl\files" 2>nul
-mkdir "C:\ProgramData\FleetControl\logs" 2>nul
-copy /y "%~dp0agent.exe" "C:\Program Files\FleetControl\agent.exe" >nul
-copy /y "%~dp0agent.toml" "C:\ProgramData\FleetControl\agent.toml" >nul
-copy /y "%~dp0server-cert.pem" "C:\ProgramData\FleetControl\server-cert.pem" >nul
-icacls "C:\ProgramData\FleetControl" /inheritance:r /grant "*S-1-5-32-544:F" "*S-1-5-18:F" >nul 2>&1
-sc stop FleetControlAgent >nul 2>&1
-timeout /t 1 /nobreak >nul
-sc delete FleetControlAgent >nul 2>&1
-sc create FleetControlAgent binPath= "\"C:\Program Files\FleetControl\agent.exe\" --service --config \"C:\ProgramData\FleetControl\agent.toml\"" start= auto obj= LocalSystem
-sc failure FleetControlAgent reset= 86400 actions= restart/60000/restart/60000/restart/60000 >nul
-sc start FleetControlAgent >nul
-echo.
-echo Done. The PC should appear in the server GUI within a few seconds.
-echo If not, check C:\ProgramData\FleetControl\logs\agent.log
-pause
-"#;
 
 #[cfg(test)]
 mod tests {

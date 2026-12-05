@@ -1,6 +1,8 @@
 mod config;
 mod deploy;
 mod discovery;
+mod http;
+mod installer;
 mod journal;
 mod net;
 mod ops;
@@ -137,6 +139,31 @@ fn main() -> Result<()> {
         tls_acceptor,
         server_tls.cert_pin.clone(),
     );
+
+    // HTTP-раздача установщика агента по LAN: на целевом ПК достаточно открыть
+    // браузером http://<server>:<port+1>, скачать файлы и запустить install.bat —
+    // ни флешки, ни сетевых логинов не нужно.
+    let installer_port = config.server.port.saturating_add(1);
+    if let Some(ip) = crate::discovery::primary_ipv4() {
+        let cert_pem = std::fs::read(data_dir.join("server-cert.pem")).unwrap_or_default();
+        if !cert_pem.is_empty() && crate::setup::agent_binary_bytes().is_some() {
+            let share = crate::installer::InstallerShare {
+                server_address: format!("{}:{}", ip, config.server.port),
+                install_key: network.install_key.clone(),
+                cert_pem: Arc::new(cert_pem),
+            };
+            crate::setup::ensure_firewall_rule("FleetControl Installer", installer_port);
+            match crate::http::spawn_installer_http(installer_port, share) {
+                Ok(port) => {
+                    tracing::info!(port, "installer download page available");
+                    println!("Installer download page: http://{}:{}", ip, port);
+                }
+                Err(error) => {
+                    tracing::warn!(%error, port = installer_port, "installer http server failed to start");
+                }
+            }
+        }
+    }
 
     {
         let network_task = network.clone();
