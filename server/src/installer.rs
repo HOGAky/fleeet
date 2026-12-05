@@ -23,7 +23,6 @@ mkdir "C:\ProgramData\FleetControl\logs" 2>nul
 copy /y "%~dp0agent.exe" "C:\Program Files\FleetControl\agent.exe" >nul
 copy /y "%~dp0agent.toml" "C:\ProgramData\FleetControl\agent.toml" >nul
 copy /y "%~dp0server-cert.pem" "C:\ProgramData\FleetControl\server-cert.pem" >nul
-icacls "C:\ProgramData\FleetControl" /inheritance:r /grant "*S-1-5-32-544:F" "*S-1-5-18:F" >nul 2>&1
 sc stop FleetControlAgent >nul 2>&1
 timeout /t 1 /nobreak >nul
 sc delete FleetControlAgent >nul 2>&1
