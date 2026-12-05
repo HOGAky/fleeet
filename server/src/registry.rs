@@ -1,0 +1,293 @@
+use anyhow::{Context, Result};
+use chrono::{DateTime, Utc};
+use rusqlite::{params, Connection};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentStatus {
+    Pending,
+    Active,
+    Revoked,
+    Blocked,
+}
+
+impl AgentStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Active => "active",
+            Self::Revoked => "revoked",
+            Self::Blocked => "blocked",
+        }
+    }
+
+    pub fn parse(value: &str) -> Self {
+        match value {
+            "active" => Self::Active,
+            "revoked" => Self::Revoked,
+            "blocked" => Self::Blocked,
+            _ => Self::Pending,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AgentRecord {
+    pub agent_id: String,
+    pub token_hash: Option<String>,
+    pub hostname: String,
+    pub mac_address: Option<String>,
+    pub last_ip: String,
+    pub agent_version: String,
+    pub os: String,
+    pub status: AgentStatus,
+    pub created_at: DateTime<Utc>,
+    pub last_seen: Option<DateTime<Utc>>,
+}
+
+#[derive(Clone)]
+pub struct Registry {
+    connection: Arc<Mutex<Connection>>,
+}
+
+impl Registry {
+    pub fn open(path: &Path) -> Result<Self> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).ok();
+        }
+        let connection =
+            Connection::open(path).with_context(|| format!("open registry {}", path.display()))?;
+        connection.execute_batch(
+            r#"
+            PRAGMA journal_mode = WAL;
+-- Версия схемы для будущих миграций: при изменении структуры
+            -- инкрементируем и выполняем ALTER-миграцию по user_version.
+            PRAGMA user_version = 1;
+            CREATE TABLE IF NOT EXISTS agents (
+                agent_id TEXT PRIMARY KEY,
+                token_hash TEXT,
+                hostname TEXT NOT NULL DEFAULT '',
+                mac_address TEXT,
+                last_ip TEXT NOT NULL DEFAULT '',
+                agent_version TEXT NOT NULL DEFAULT '',
+                os TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'pending',
+                created_at TEXT NOT NULL,
+                last_seen TEXT
+            );
+            "#,
+        )?;
+        Ok(Self {
+            connection: Arc::new(Mutex::new(connection)),
+        })
+    }
+
+    pub fn upsert_enrolled(&self, record: &AgentRecord) -> Result<()> {
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|_| anyhow::anyhow!("registry lock poisoned"))?;
+        connection.execute(
+            "INSERT INTO agents(agent_id, token_hash, hostname, mac_address, last_ip, agent_version, os, status, created_at, last_seen)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(agent_id) DO UPDATE SET
+                token_hash=excluded.token_hash,
+                hostname=excluded.hostname,
+                mac_address=excluded.mac_address,
+                last_ip=excluded.last_ip,
+                agent_version=excluded.agent_version,
+                os=excluded.os,
+                status=excluded.status,
+                last_seen=excluded.last_seen",
+            params![
+                record.agent_id,
+                record.token_hash,
+                record.hostname,
+                record.mac_address,
+                record.last_ip,
+                record.agent_version,
+                record.os,
+                record.status.as_str(),
+                record.created_at.to_rfc3339(),
+                record.last_seen.map(|time| time.to_rfc3339()),
+            ],
+        )
+        .context("upsert agent registry record")?;
+        Ok(())
+    }
+
+    pub fn touch(
+        &self,
+        agent_id: &str,
+        hostname: &str,
+        mac_address: Option<&str>,
+        ip: &str,
+        agent_version: &str,
+        os: &str,
+    ) -> Result<()> {
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|_| anyhow::anyhow!("registry lock poisoned"))?;
+        connection.execute(
+            "UPDATE agents SET hostname=?2, mac_address=COALESCE(?3, mac_address), last_ip=?4, agent_version=?5, os=?6, last_seen=?7
+             WHERE agent_id=?1",
+            params![
+                agent_id,
+                hostname,
+                mac_address,
+                ip,
+                agent_version,
+                os,
+                Utc::now().to_rfc3339()
+            ],
+        )
+        .context("update agent registry record")?;
+        Ok(())
+    }
+
+    pub fn get(&self, agent_id: &str) -> Option<AgentRecord> {
+        let connection = self.connection.lock().ok()?;
+        connection
+            .query_row(
+                "SELECT agent_id, token_hash, hostname, mac_address, last_ip, agent_version, os, status, created_at, last_seen
+                 FROM agents WHERE agent_id=?1",
+                params![agent_id],
+                record_from_row,
+            )
+            .ok()
+    }
+
+    pub fn all(&self) -> Vec<AgentRecord> {
+        let Ok(connection) = self.connection.lock() else {
+            return Vec::new();
+        };
+        let mut stmt = match connection.prepare(
+            "SELECT agent_id, token_hash, hostname, mac_address, last_ip, agent_version, os, status, created_at, last_seen
+             FROM agents ORDER BY agent_id",
+        ) {
+            Ok(stmt) => stmt,
+            Err(_) => return Vec::new(),
+        };
+        let rows = stmt.query_map([], record_from_row);
+        rows.map(|rows| rows.flatten().collect())
+            .unwrap_or_default()
+    }
+
+    pub fn set_status(&self, agent_id: &str, status: AgentStatus) -> Result<()> {
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|_| anyhow::anyhow!("registry lock poisoned"))?;
+        connection
+            .execute(
+                "UPDATE agents SET status=?2 WHERE agent_id=?1",
+                params![agent_id, status.as_str()],
+            )
+            .context("update agent status")?;
+        Ok(())
+    }
+
+    pub fn set_token_hash(&self, agent_id: &str, token_hash: &str) -> Result<()> {
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|_| anyhow::anyhow!("registry lock poisoned"))?;
+        connection
+            .execute(
+                "UPDATE agents SET token_hash=?2 WHERE agent_id=?1",
+                params![agent_id, token_hash],
+            )
+            .context("update agent token hash")?;
+        Ok(())
+    }
+
+    pub fn remove(&self, agent_id: &str) -> Result<()> {
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|_| anyhow::anyhow!("registry lock poisoned"))?;
+        connection
+            .execute("DELETE FROM agents WHERE agent_id=?1", params![agent_id])
+            .context("remove agent from registry")?;
+        Ok(())
+    }
+}
+
+fn record_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentRecord> {
+    let created_at: String = row.get(8)?;
+    let last_seen: Option<String> = row.get(9)?;
+    let status: String = row.get(7)?;
+    Ok(AgentRecord {
+        agent_id: row.get(0)?,
+        token_hash: row.get(1)?,
+        hostname: row.get(2)?,
+        mac_address: row.get(3)?,
+        last_ip: row.get(4)?,
+        agent_version: row.get(5)?,
+        os: row.get(6)?,
+        status: AgentStatus::parse(&status),
+        created_at: parse_time(&created_at),
+        last_seen: last_seen.map(|value| parse_time(&value)),
+    })
+}
+
+fn parse_time(value: &str) -> DateTime<Utc> {
+    // При повреждённой записи подставляем MIN_UTC, а не "сейчас": иначе
+    // старая история реестра выглядела бы как свежая активность.
+    DateTime::parse_from_rfc3339(value)
+        .map(|time| time.with_timezone(&Utc))
+        .unwrap_or(DateTime::<Utc>::MIN_UTC)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upsert_and_read_back() {
+        let path = std::env::temp_dir().join(format!(
+            "fleetcontrol-registry-test-{}.db",
+            uuid::Uuid::new_v4()
+        ));
+        let registry = Registry::open(&path).unwrap();
+        let record = AgentRecord {
+            agent_id: "pc-test".into(),
+            token_hash: Some("hash".into()),
+            hostname: "TEST-PC".into(),
+            mac_address: Some("AA:BB:CC:DD:EE:FF".into()),
+            last_ip: "192.168.1.5".into(),
+            agent_version: "1.0.0".into(),
+            os: "Windows 11".into(),
+            status: AgentStatus::Pending,
+            created_at: Utc::now(),
+            last_seen: None,
+        };
+        registry.upsert_enrolled(&record).unwrap();
+        let loaded = registry.get("pc-test").unwrap();
+        assert_eq!(loaded.status, AgentStatus::Pending);
+        assert_eq!(loaded.mac_address.as_deref(), Some("AA:BB:CC:DD:EE:FF"));
+        registry.set_status("pc-test", AgentStatus::Active).unwrap();
+        assert_eq!(registry.get("pc-test").unwrap().status, AgentStatus::Active);
+        registry
+            .touch(
+                "pc-test",
+                "TEST-PC",
+                None,
+                "192.168.1.6",
+                "1.0.1",
+                "Windows 11",
+            )
+            .unwrap();
+        let loaded = registry.get("pc-test").unwrap();
+        assert_eq!(loaded.last_ip, "192.168.1.6");
+        assert_eq!(loaded.mac_address.as_deref(), Some("AA:BB:CC:DD:EE:FF"));
+        registry.remove("pc-test").unwrap();
+        assert!(registry.get("pc-test").is_none());
+        drop(registry);
+        std::fs::remove_file(&path).ok();
+        std::fs::remove_file(path.with_extension("db-shm")).ok();
+        std::fs::remove_file(path.with_extension("db-wal")).ok();
+    }
+}

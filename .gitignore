@@ -1,0 +1,4 @@
+target/
+testdata/
+*.pem
+AGENTS.md

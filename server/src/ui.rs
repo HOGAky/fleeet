@@ -1,0 +1,1262 @@
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, Sender};
+use std::sync::Arc;
+
+use chrono::Utc;
+use eframe::egui::{self, Color32, RichText, ScrollArea, TextEdit};
+use fleetcontrol_shared::TaskStatus;
+use sha2::{Digest, Sha256};
+use std::io::Read;
+use tokio::runtime::Runtime;
+
+use crate::config::ServerConfig;
+use crate::net::{
+    cancel_file_transfer, close_console, open_console, send_console_input, NetworkState,
+};
+use crate::ops::{launch_bat, send_file_to_targets, send_file_to_targets_ex};
+use crate::state::{AgentUi, OperationEntry, SharedUi};
+
+/// Результат фонового вычисления размера и SHA-256 выбранного файла:
+/// (путь, результат с размером и хешем).
+type FileInfoResult = (String, Result<(u64, String), String>);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Computers,
+    Files,
+    Bat,
+    Console,
+    Journal,
+    Settings,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TargetMode {
+    Selected,
+    AllOnline,
+}
+
+pub struct FleetControlApp {
+    shared: SharedUi,
+    network: NetworkState,
+    config: Arc<ServerConfig>,
+    config_path: PathBuf,
+    runtime: Runtime,
+    tab: Tab,
+    selected_agents: HashSet<String>,
+    target_mode: TargetMode,
+    status_message: String,
+
+    file_path: String,
+    file_destination: String,
+    file_run_after: bool,
+    file_timeout: u64,
+
+    bat_local_path: String,
+    bat_remote_path: String,
+    bat_working_dir: String,
+    bat_arguments: String,
+    bat_timeout: u64,
+    bat_send_first: bool,
+
+    console_agent: String,
+    console_shell: String,
+    console_input: String,
+    active_console_session: Option<String>,
+    console_tx: Sender<Result<String, String>>,
+    console_rx: Receiver<Result<String, String>>,
+    file_tx: Sender<Result<usize, String>>,
+    file_rx: Receiver<Result<usize, String>>,
+    admin_tx: Sender<String>,
+    admin_rx: Receiver<String>,
+    file_info_tx: Sender<FileInfoResult>,
+    file_info_rx: Receiver<FileInfoResult>,
+    file_size: Option<u64>,
+    file_sha256: String,
+
+    journal_agent_filter: String,
+    journal_type_filter: String,
+    journal_status_filter: String,
+    journal_task_filter: String,
+    journal_file_filter: String,
+    journal_date_filter: String,
+    show_install_key: bool,
+}
+
+impl FleetControlApp {
+    pub fn new(
+        shared: SharedUi,
+        network: NetworkState,
+        config: Arc<ServerConfig>,
+        config_path: PathBuf,
+        runtime: Runtime,
+    ) -> Self {
+        let (console_tx, console_rx) = std::sync::mpsc::channel();
+        let (file_tx, file_rx) = std::sync::mpsc::channel();
+        let (admin_tx, admin_rx) = std::sync::mpsc::channel();
+        let (file_info_tx, file_info_rx) = std::sync::mpsc::channel();
+        let default_timeout = config.execution.default_timeout_sec;
+        Self {
+            shared,
+            network,
+            config,
+            config_path,
+            runtime,
+            tab: Tab::Computers,
+            selected_agents: HashSet::new(),
+            target_mode: TargetMode::Selected,
+            status_message: String::new(),
+            file_path: String::new(),
+            file_destination: String::new(),
+            file_run_after: true,
+            file_timeout: default_timeout,
+            bat_local_path: String::new(),
+            bat_remote_path: String::new(),
+            bat_working_dir: String::new(),
+            bat_arguments: String::new(),
+            bat_timeout: default_timeout,
+            bat_send_first: true,
+            console_agent: String::new(),
+            console_shell: "cmd".into(),
+            console_input: String::new(),
+            active_console_session: None,
+            console_tx,
+            console_rx,
+            file_tx,
+            file_rx,
+            admin_tx,
+            admin_rx,
+            file_info_tx,
+            file_info_rx,
+            file_size: None,
+            file_sha256: String::new(),
+            journal_agent_filter: String::new(),
+            journal_type_filter: String::new(),
+            journal_status_filter: String::new(),
+            journal_task_filter: String::new(),
+            journal_file_filter: String::new(),
+            journal_date_filter: String::new(),
+            show_install_key: false,
+        }
+    }
+
+    fn targets(&self, agents: &[AgentUi]) -> Vec<String> {
+        match self.target_mode {
+            TargetMode::Selected => agents
+                .iter()
+                .filter(|agent| self.selected_agents.contains(&agent.agent_id))
+                .map(|agent| agent.agent_id.clone())
+                .collect(),
+            TargetMode::AllOnline => agents
+                .iter()
+                .filter(|agent| agent.online)
+                .map(|agent| agent.agent_id.clone())
+                .collect(),
+        }
+    }
+
+    fn snapshot_agents(&self) -> Vec<AgentUi> {
+        self.shared
+            .read()
+            .map(|ui| {
+                let mut agents: Vec<_> = ui.agents.values().cloned().collect();
+                agents.sort_by(|a, b| a.agent_id.cmp(&b.agent_id));
+                agents
+            })
+            .unwrap_or_default()
+    }
+
+    fn top_panel(&mut self, ctx: &egui::Context) {
+        egui::TopBottomPanel::top("top_panel").show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.heading("FleetControl Server");
+                ui.separator();
+                let (running, online, offline, active_tasks) = self
+                    .shared
+                    .read()
+                    .map(|state| {
+                        (
+                            state.server_running,
+                            state.online_count(),
+                            state.offline_count(),
+                            state
+                                .agents
+                                .values()
+                                .filter(|agent| agent.active_task.is_some())
+                                .count(),
+                        )
+                    })
+                    .unwrap_or((false, 0, 0, 0));
+                if running {
+                    ui.label(RichText::new("Сервер: Online").color(Color32::GREEN));
+                } else {
+                    ui.label(RichText::new("Сервер: Offline").color(Color32::RED));
+                }
+                ui.label(format!("Порт: {}", self.config.server.port));
+                ui.label(format!("Онлайн ПК: {online}"));
+                ui.label(format!("Офлайн ПК: {offline}"));
+                ui.label(format!("Активные задачи: {active_tasks}"));
+            });
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut self.tab, Tab::Computers, "ПК");
+                ui.selectable_value(&mut self.tab, Tab::Files, "Отправка файлов");
+                ui.selectable_value(&mut self.tab, Tab::Bat, "Запуск BAT");
+                ui.selectable_value(&mut self.tab, Tab::Console, "Консоль");
+                ui.selectable_value(&mut self.tab, Tab::Journal, "Журнал");
+                ui.selectable_value(&mut self.tab, Tab::Settings, "Настройки");
+            });
+            if !self.status_message.is_empty() {
+                ui.label(RichText::new(&self.status_message).color(Color32::YELLOW));
+            }
+        });
+    }
+
+    fn computers_tab(&mut self, ui: &mut egui::Ui) {
+        let agents = self.snapshot_agents();
+
+        // Заявки новых ПК, ожидающие подтверждения администратором
+        let pending: Vec<_> = agents
+            .iter()
+            .filter(|agent| agent.status == crate::registry::AgentStatus::Pending)
+            .cloned()
+            .collect();
+        if !pending.is_empty() {
+            ui.group(|ui| {
+                ui.label(
+                    RichText::new(format!("Заявки на подключение: {}", pending.len()))
+                        .color(Color32::YELLOW)
+                        .strong(),
+                );
+                for agent in &pending {
+                    ui.horizontal(|ui| {
+                        ui.label(format!(
+                            "{} ({}, {})",
+                            agent.agent_id, agent.hostname, agent.ip
+                        ));
+                        if ui.button("Подтвердить").clicked() {
+                            crate::net::approve_agent(&self.network, &agent.agent_id);
+                            self.status_message = format!("ПК {} подтверждён", agent.agent_id);
+                        }
+                        if ui.button("Отклонить").clicked() {
+                            crate::net::reject_agent(&self.network, &agent.agent_id);
+                            self.status_message = format!("Заявка {} отклонена", agent.agent_id);
+                        }
+                    });
+                }
+            });
+            ui.separator();
+        }
+
+        ui.horizontal(|ui| {
+            if ui.button("Выбрать все онлайн").clicked() {
+                self.selected_agents = agents
+                    .iter()
+                    .filter(|agent| agent.online)
+                    .map(|agent| agent.agent_id.clone())
+                    .collect();
+            }
+            if ui.button("Снять выбор").clicked() {
+                self.selected_agents.clear();
+            }
+            ui.label(format!("Выбрано: {}", self.selected_agents.len()));
+        });
+        ui.separator();
+        ScrollArea::vertical().show(ui, |ui| {
+            egui::Grid::new("agents_table")
+                .striped(true)
+                .num_columns(13)
+                .show(ui, |ui| {
+                    ui.strong("Выбор");
+                    ui.strong("Статус");
+                    ui.strong("Agent ID");
+                    ui.strong("Имя ПК");
+                    ui.strong("IP");
+                    ui.strong("MAC");
+                    ui.strong("Версия");
+                    ui.strong("ОС");
+                    ui.strong("Подключён");
+                    ui.strong("Активность");
+                    ui.strong("Задача");
+                    ui.strong("Результат");
+                    ui.strong("Действия");
+                    ui.end_row();
+
+                    for agent in &agents {
+                        let mut selected = self.selected_agents.contains(&agent.agent_id);
+                        if ui.checkbox(&mut selected, "").changed() {
+                            if selected {
+                                self.selected_agents.insert(agent.agent_id.clone());
+                            } else {
+                                self.selected_agents.remove(&agent.agent_id);
+                            }
+                        }
+                        ui.label(status_label(agent));
+                        ui.label(&agent.agent_id);
+                        ui.label(&agent.hostname);
+                        ui.label(&agent.ip);
+                        ui.label(agent.mac_address.as_deref().unwrap_or("—"));
+                        ui.label(&agent.agent_version);
+                        ui.label(&agent.os);
+                        ui.label(
+                            agent
+                                .connected_at
+                                .map(|time| format_local_time(time, "%d.%m %H:%M:%S"))
+                                .unwrap_or_else(|| "—".into()),
+                        );
+                        ui.label(
+                            agent
+                                .last_activity
+                                .map(|time| format_local_time(time, "%d.%m %H:%M:%S"))
+                                .unwrap_or_else(|| "—".into()),
+                        );
+                        ui.label(agent.active_task.as_deref().unwrap_or("—"));
+                        ui.label(agent.last_result.as_deref().unwrap_or("—"));
+                        ui.horizontal(|ui| {
+                            if agent.online {
+                                if ui.small_button("Файл").clicked() {
+                                    self.selected_agents.insert(agent.agent_id.clone());
+                                    self.tab = Tab::Files;
+                                }
+                                if ui.small_button("BAT").clicked() {
+                                    self.selected_agents.insert(agent.agent_id.clone());
+                                    self.tab = Tab::Bat;
+                                }
+                                if ui.small_button("Консоль").clicked() {
+                                    self.console_agent = agent.agent_id.clone();
+                                    self.tab = Tab::Console;
+                                }
+                            } else if agent.mac_address.is_some()
+                                && agent.status == crate::registry::AgentStatus::Active
+                                && ui.small_button("Включить").clicked()
+                            {
+                                match crate::net::wake_agent(&self.network, &agent.agent_id) {
+                                    Ok(()) => {
+                                        self.status_message =
+                                            format!("Magic packet отправлен на {}", agent.agent_id)
+                                    }
+                                    Err(error) => {
+                                        self.status_message = format!("WoL ошибка: {error}")
+                                    }
+                                }
+                            }
+                            ui.menu_button("Управление", |ui| {
+                                if agent.status == crate::registry::AgentStatus::Blocked {
+                                    if ui.button("Разблокировать").clicked() {
+                                        crate::net::unblock_agent(&self.network, &agent.agent_id);
+                                        ui.close_menu();
+                                    }
+                                } else if ui.button("Заблокировать").clicked() {
+                                    crate::net::block_agent(&self.network, &agent.agent_id);
+                                    ui.close_menu();
+                                }
+                                if ui.button("Сбросить токен").clicked() {
+                                    let network = self.network.clone();
+                                    let agent_id = agent.agent_id.clone();
+                                    let tx = self.admin_tx.clone();
+                                    self.runtime.spawn(async move {
+                                        let message = match crate::net::rotate_agent_token(
+                                            &network, &agent_id,
+                                        )
+                                        .await
+                                        {
+                                            Ok(()) => {
+                                                format!("Ротация токена запущена для {agent_id}")
+                                            }
+                                            Err(error) => format!(
+                                                "Не удалось сбросить токен {agent_id}: {error}"
+                                            ),
+                                        };
+                                        let _ = tx.send(message);
+                                    });
+                                    ui.close_menu();
+                                }
+                                if ui.button("Отозвать доступ").clicked() {
+                                    crate::net::revoke_agent(
+                                        &self.network,
+                                        &agent.agent_id,
+                                        "отозван администратором",
+                                    );
+                                    ui.close_menu();
+                                }
+                                if ui.button("Удалить из реестра").clicked() {
+                                    crate::net::remove_agent(&self.network, &agent.agent_id);
+                                    ui.close_menu();
+                                }
+                            });
+                        });
+                        ui.end_row();
+                    }
+                });
+        });
+    }
+
+    fn target_selector(&mut self, ui: &mut egui::Ui, agents: &[AgentUi]) -> Vec<String> {
+        ui.horizontal(|ui| {
+            ui.radio_value(&mut self.target_mode, TargetMode::Selected, "Выбранные ПК");
+            ui.radio_value(
+                &mut self.target_mode,
+                TargetMode::AllOnline,
+                "Все онлайн-ПК",
+            );
+        });
+        let targets = self.targets(agents);
+        ui.label(format!("Целей: {}", targets.len()));
+        if targets.is_empty() {
+            ui.label(
+                RichText::new("Выберите ПК на вкладке «ПК» или используйте режим всех онлайн-ПК")
+                    .color(Color32::YELLOW),
+            );
+        }
+        targets
+    }
+
+    fn poll_file_results(&mut self) {
+        while let Ok(message) = self.admin_rx.try_recv() {
+            self.status_message = message;
+        }
+        while let Ok(result) = self.file_rx.try_recv() {
+            self.status_message = match result {
+                Ok(count) => format!("Передача поставлена в очередь для {count} ПК"),
+                Err(error) => format!("Не удалось начать передачу: {error}"),
+            };
+        }
+        while let Ok((path, result)) = self.file_info_rx.try_recv() {
+            if path != self.file_path {
+                continue;
+            }
+            match result {
+                Ok((size, sha256)) => {
+                    self.file_size = Some(size);
+                    self.file_sha256 = sha256;
+                }
+                Err(error) => {
+                    self.file_size = None;
+                    self.file_sha256 = format!("ошибка: {error}");
+                }
+            }
+        }
+    }
+
+    fn files_tab(&mut self, ui: &mut egui::Ui) {
+        let agents = self.snapshot_agents();
+        ui.heading("Отправка файла");
+        ui.horizontal(|ui| {
+            if ui.button("Выбрать файл…").clicked() {
+                if let Some(path) = rfd::FileDialog::new().pick_file() {
+                    self.file_path = path.display().to_string();
+                    self.file_size = None;
+                    self.file_sha256 = "вычисляется…".into();
+                    let tx = self.file_info_tx.clone();
+                    let file_name = self.file_path.clone();
+                    std::thread::spawn(move || {
+                        let result = calculate_file_info(&file_name);
+                        let _ = tx.send((file_name, result));
+                    });
+                }
+            }
+            ui.label(if self.file_path.is_empty() {
+                "Файл не выбран"
+            } else {
+                &self.file_path
+            });
+        });
+        if !self.file_path.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(format!(
+                    "Размер: {}",
+                    self.file_size
+                        .map(format_bytes)
+                        .unwrap_or_else(|| "—".into())
+                ));
+                ui.separator();
+                ui.label(format!("SHA-256: {}", self.file_sha256));
+            });
+        }
+        ui.horizontal(|ui| {
+            ui.label("Путь назначения:");
+            ui.add(
+                TextEdit::singleline(&mut self.file_destination)
+                    .desired_width(520.0)
+                    .hint_text("Пусто — C:\\ProgramData\\FleetControl\\files\\<имя файла>"),
+            );
+        });
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut self.file_run_after, "Запустить после загрузки");
+            ui.label("Таймаут:");
+            ui.add(
+                egui::DragValue::new(&mut self.file_timeout)
+                    .range(1..=self.config.execution.max_timeout_sec),
+            );
+            ui.label("сек");
+        });
+        let targets = self.target_selector(ui, &agents);
+        ui.add_space(8.0);
+        if ui.button("Отправить").clicked() {
+            if self.file_path.is_empty() {
+                self.status_message = "Не выбран файл".into();
+            } else if targets.is_empty() {
+                self.status_message = "Не выбраны целевые ПК".into();
+            } else {
+                let network = self.network.clone();
+                let source = self.file_path.clone();
+                let destination = if self.file_destination.trim().is_empty() {
+                    None
+                } else {
+                    Some(self.file_destination.trim().to_string())
+                };
+                let run_after = self.file_run_after;
+                let timeout = self.file_timeout;
+                let tx = self.file_tx.clone();
+                self.runtime.spawn(async move {
+                    let result = send_file_to_targets(
+                        network,
+                        targets,
+                        source,
+                        destination,
+                        run_after,
+                        timeout,
+                    )
+                    .await
+                    .map_err(|error| error.to_string());
+                    let _ = tx.send(result);
+                });
+                self.status_message = "Подготовка передачи…".into();
+            }
+        }
+        ui.separator();
+        ui.heading("Прогресс передач");
+        let progress = self
+            .shared
+            .read()
+            .map(|state| {
+                let mut progress: Vec<_> = state.transfer_progress.values().cloned().collect();
+                progress.sort_by(|a, b| a.transfer_id.cmp(&b.transfer_id));
+                progress
+            })
+            .unwrap_or_default();
+        ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
+            for item in progress {
+                let fraction = if item.total_bytes == 0 {
+                    1.0
+                } else {
+                    item.bytes_sent as f32 / item.total_bytes as f32
+                };
+                ui.horizontal(|ui| {
+                    ui.label(format!("{} → {}", item.file_name, item.agent_id));
+                    ui.add(
+                        egui::ProgressBar::new(fraction)
+                            .show_percentage()
+                            .desired_width(260.0),
+                    );
+                    ui.label(&item.status);
+                    if !item.retryable
+                        && item.bytes_sent < item.total_bytes
+                        && ui.small_button("Отмена").clicked()
+                    {
+                        let network = self.network.clone();
+                        let agent_id = item.agent_id.clone();
+                        let transfer_id = item.transfer_id.clone();
+                        self.runtime.spawn(async move {
+                            let _ = cancel_file_transfer(&network, &agent_id, &transfer_id).await;
+                        });
+                    } else if item.retryable && ui.small_button("Повторить").clicked() {
+                        let network = self.network.clone();
+                        let agent_id = item.agent_id.clone();
+                        let source_path = item.source_path.clone();
+                        let destination = item.destination.clone();
+                        let run_after = item.run_after;
+                        let timeout_sec = item.timeout_sec;
+                        let action_arguments = item.action_arguments.clone();
+                        let action_working_dir = item.action_working_dir.clone();
+                        let tx = self.file_tx.clone();
+                        self.runtime.spawn(async move {
+                            let result = send_file_to_targets_ex(
+                                network,
+                                vec![agent_id],
+                                source_path,
+                                Some(destination),
+                                run_after,
+                                timeout_sec,
+                                action_arguments,
+                                action_working_dir,
+                            )
+                            .await
+                            .map_err(|error| error.to_string());
+                            let _ = tx.send(result);
+                        });
+                    }
+                });
+            }
+        });
+    }
+
+    fn bat_tab(&mut self, ui: &mut egui::Ui) {
+        let agents = self.snapshot_agents();
+        ui.heading("Запуск BAT/CMD");
+        ui.checkbox(
+            &mut self.bat_send_first,
+            "Сначала отправить локальный файл на ПК",
+        );
+        if self.bat_send_first {
+            ui.horizontal(|ui| {
+                if ui.button("Выбрать .bat/.cmd…").clicked() {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("BAT/CMD", &["bat", "cmd"])
+                        .pick_file()
+                    {
+                        self.bat_local_path = path.display().to_string();
+                    }
+                }
+                ui.label(if self.bat_local_path.is_empty() {
+                    "Файл не выбран"
+                } else {
+                    &self.bat_local_path
+                });
+            });
+        } else {
+            ui.horizontal(|ui| {
+                ui.label("Путь на удалённом ПК:");
+                ui.add(
+                    TextEdit::singleline(&mut self.bat_remote_path)
+                        .desired_width(520.0)
+                        .hint_text("C:\\ProgramData\\FleetControl\\files\\script.bat"),
+                );
+            });
+        }
+        ui.horizontal(|ui| {
+            ui.label("Аргументы:");
+            ui.add(TextEdit::singleline(&mut self.bat_arguments).desired_width(360.0));
+            ui.label("Рабочая директория:");
+            ui.add(TextEdit::singleline(&mut self.bat_working_dir).desired_width(300.0));
+        });
+        ui.horizontal(|ui| {
+            ui.label("Таймаут:");
+            ui.add(
+                egui::DragValue::new(&mut self.bat_timeout)
+                    .range(1..=self.config.execution.max_timeout_sec),
+            );
+            ui.label("сек");
+        });
+        let targets = self.target_selector(ui, &agents);
+        if ui.button("Запустить").clicked() {
+            if targets.is_empty() {
+                self.status_message = "Не выбраны целевые ПК".into();
+            } else if self.bat_send_first {
+                if self.bat_local_path.is_empty() {
+                    self.status_message = "Не выбран BAT/CMD файл".into();
+                } else {
+                    let network = self.network.clone();
+                    let source = self.bat_local_path.clone();
+                    let timeout = self.bat_timeout;
+                    let args = split_arguments(&self.bat_arguments);
+                    let workdir = if self.bat_working_dir.trim().is_empty() {
+                        None
+                    } else {
+                        Some(self.bat_working_dir.trim().to_string())
+                    };
+                    let tx = self.file_tx.clone();
+                    self.runtime.spawn(async move {
+                        let result = send_file_to_targets_ex(
+                            network, targets, source, None, true, timeout, args, workdir,
+                        )
+                        .await
+                        .map_err(|error| error.to_string());
+                        let _ = tx.send(result);
+                    });
+                    self.status_message = "Подготовка файла к отправке…".into();
+                }
+            } else {
+                let remote = self.bat_remote_path.trim().to_string();
+                if remote.is_empty() {
+                    self.status_message = "Укажите путь к BAT/CMD на удалённом ПК".into();
+                } else {
+                    let args = split_arguments(&self.bat_arguments);
+                    let workdir = if self.bat_working_dir.trim().is_empty() {
+                        None
+                    } else {
+                        Some(self.bat_working_dir.trim().to_string())
+                    };
+                    let network = self.network.clone();
+                    let timeout = self.bat_timeout;
+                    self.runtime.spawn(async move {
+                        launch_bat(network, targets, remote, workdir, args, timeout).await;
+                    });
+                    self.status_message = "Команда отправлена".into();
+                }
+            }
+        }
+        ui.separator();
+        ui.heading("Последние результаты");
+        let entries = self
+            .shared
+            .read()
+            .map(|state| {
+                state
+                    .operations
+                    .iter()
+                    .filter(|entry| {
+                        entry.operation_type == "run_bat" || entry.operation_type == "send_file_run"
+                    })
+                    .take(8)
+                    .cloned()
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
+            if entries.is_empty() {
+                ui.label("Результаты появятся после выполнения команды.");
+            }
+            for entry in &entries {
+                operation_view(ui, entry);
+            }
+        });
+    }
+
+    fn console_tab(&mut self, ui: &mut egui::Ui) {
+        while let Ok(result) = self.console_rx.try_recv() {
+            match result {
+                Ok(session_id) => {
+                    self.active_console_session = Some(session_id.clone());
+                    self.status_message =
+                        format!("Запрос открытия консоли отправлен: {session_id}");
+                }
+                Err(error) => self.status_message = format!("Не удалось открыть консоль: {error}"),
+            }
+        }
+
+        let agents = self.snapshot_agents();
+        ui.heading("Удалённая консоль");
+        ui.horizontal(|ui| {
+            egui::ComboBox::from_label("ПК")
+                .selected_text(if self.console_agent.is_empty() {
+                    "Выберите ПК"
+                } else {
+                    &self.console_agent
+                })
+                .show_ui(ui, |ui| {
+                    for agent in agents.iter().filter(|agent| agent.online) {
+                        ui.selectable_value(
+                            &mut self.console_agent,
+                            agent.agent_id.clone(),
+                            format!("{} ({})", agent.agent_id, agent.hostname),
+                        );
+                    }
+                });
+            egui::ComboBox::from_label("Оболочка")
+                .selected_text(&self.console_shell)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.console_shell, "cmd".to_string(), "cmd");
+                    ui.selectable_value(
+                        &mut self.console_shell,
+                        "powershell".to_string(),
+                        "PowerShell",
+                    );
+                    ui.selectable_value(
+                        &mut self.console_shell,
+                        "pwsh".to_string(),
+                        "PowerShell 7",
+                    );
+                });
+            if ui.button("Подключиться").clicked() {
+                if self.console_agent.is_empty() {
+                    self.status_message = "Выберите ПК".into();
+                } else {
+                    let tx = self.console_tx.clone();
+                    let network = self.network.clone();
+                    let agent = self.console_agent.clone();
+                    let shell = self.console_shell.clone();
+                    self.runtime.spawn(async move {
+                        let result = open_console(network, agent, shell)
+                            .await
+                            .map_err(|error| error.to_string());
+                        let _ = tx.send(result);
+                    });
+                }
+            }
+            if ui.button("Отключиться").clicked() {
+                if let Some(session_id) = self.active_console_session.take() {
+                    let network = self.network.clone();
+                    self.runtime.spawn(async move {
+                        let _ = close_console(&network, &session_id).await;
+                    });
+                }
+            }
+        });
+
+        let sessions = self
+            .shared
+            .read()
+            .map(|state| state.console_sessions.values().cloned().collect::<Vec<_>>())
+            .unwrap_or_default();
+        if !sessions.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Сессии:");
+                for session in &sessions {
+                    let text = format!(
+                        "{} → {} {} {} ({})",
+                        session.session_id,
+                        session.agent_id,
+                        session.shell,
+                        format_local_time(session.opened_at, "%H:%M:%S"),
+                        if session.active { "active" } else { "closed" }
+                    );
+                    if ui
+                        .selectable_label(
+                            self.active_console_session.as_deref() == Some(&session.session_id),
+                            text,
+                        )
+                        .clicked()
+                    {
+                        self.active_console_session = Some(session.session_id.clone());
+                    }
+                    if session.active && ui.small_button("Закрыть").clicked() {
+                        if self.active_console_session.as_deref() == Some(&session.session_id) {
+                            self.active_console_session = None;
+                        }
+                        let network = self.network.clone();
+                        let session_id = session.session_id.clone();
+                        self.runtime.spawn(async move {
+                            let _ = close_console(&network, &session_id).await;
+                        });
+                    }
+                }
+            });
+        }
+
+        let output = self.active_console_session.as_ref().and_then(|session_id| {
+            self.shared.read().ok().and_then(|state| {
+                state
+                    .console_sessions
+                    .get(session_id)
+                    .map(|session| session.output.clone())
+            })
+        });
+        let mut output_text = output.unwrap_or_else(|| "Консоль не подключена.".into());
+        ScrollArea::vertical()
+            .max_height(430.0)
+            .stick_to_bottom(true)
+            .show(ui, |ui| {
+                ui.add(
+                    TextEdit::multiline(&mut output_text)
+                        .font(egui::TextStyle::Monospace)
+                        .desired_width(f32::INFINITY)
+                        .desired_rows(22)
+                        .interactive(false),
+                );
+            });
+        ui.horizontal(|ui| {
+            let response = ui.add(
+                TextEdit::singleline(&mut self.console_input)
+                    .desired_width(650.0)
+                    .hint_text("Введите команду и нажмите Enter"),
+            );
+            let enter_pressed =
+                response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+            if ui.button("Отправить").clicked() || enter_pressed {
+                if let Some(session_id) = self.active_console_session.clone() {
+                    let mut data = self.console_input.clone();
+                    self.console_input.clear();
+                    if !data.ends_with("\r\n") {
+                        data.push_str("\r\n");
+                    }
+                    let network = self.network.clone();
+                    self.runtime.spawn(async move {
+                        let _ = send_console_input(&network, &session_id, data).await;
+                    });
+                }
+            }
+        });
+    }
+
+    fn journal_tab(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Журнал операций");
+        ui.horizontal(|ui| {
+            ui.label("Agent ID:");
+            ui.add(TextEdit::singleline(&mut self.journal_agent_filter).desired_width(120.0));
+            ui.label("Тип:");
+            ui.add(TextEdit::singleline(&mut self.journal_type_filter).desired_width(120.0));
+            ui.label("Статус:");
+            ui.add(TextEdit::singleline(&mut self.journal_status_filter).desired_width(120.0));
+        });
+        ui.horizontal(|ui| {
+            ui.label("ID задачи:");
+            ui.add(TextEdit::singleline(&mut self.journal_task_filter).desired_width(150.0));
+            ui.label("Файл:");
+            ui.add(TextEdit::singleline(&mut self.journal_file_filter).desired_width(150.0));
+            ui.label("Дата:");
+            ui.add(
+                TextEdit::singleline(&mut self.journal_date_filter)
+                    .desired_width(100.0)
+                    .hint_text("ГГГГ-ММ-ДД"),
+            );
+        });
+        let entries = self
+            .shared
+            .read()
+            .map(|state| state.operations.clone())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|entry| {
+                self.journal_agent_filter.is_empty()
+                    || entry.agent_id.contains(&self.journal_agent_filter)
+            })
+            .filter(|entry| {
+                self.journal_type_filter.is_empty()
+                    || entry.operation_type.contains(&self.journal_type_filter)
+            })
+            .filter(|entry| {
+                self.journal_status_filter.is_empty()
+                    || entry.status.as_str().contains(&self.journal_status_filter)
+            })
+            .filter(|entry| {
+                self.journal_task_filter.is_empty()
+                    || entry.task_id.contains(&self.journal_task_filter)
+            })
+            .filter(|entry| {
+                self.journal_file_filter.is_empty()
+                    || entry.file_name.contains(&self.journal_file_filter)
+            })
+            .filter(|entry| {
+                self.journal_date_filter.is_empty()
+                    || format_local_time(entry.timestamp, "%Y-%m-%d")
+                        .contains(&self.journal_date_filter)
+            })
+            .collect::<Vec<_>>();
+        ScrollArea::vertical().show(ui, |ui| {
+            for entry in entries.iter().take(300) {
+                operation_view(ui, entry);
+            }
+        });
+    }
+
+    fn settings_tab(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Настройки сервера");
+        ui.label(format!("Файл конфигурации: {}", self.config_path.display()));
+        ui.separator();
+        egui::Grid::new("settings_grid")
+            .num_columns(2)
+            .striped(true)
+            .show(ui, |ui| {
+                ui.label("Адрес прослушивания");
+                ui.label(format!(
+                    "{}:{}",
+                    self.config.server.bind_address, self.config.server.port
+                ));
+                ui.end_row();
+                ui.label("Максимум агентов");
+                ui.label(self.config.server.max_agents.to_string());
+                ui.end_row();
+                ui.label("Максимум одновременных передач");
+                ui.label(self.config.server.max_concurrent_transfers.to_string());
+                ui.end_row();
+                ui.label("Размер чанка");
+                ui.label(format!("{} байт", self.config.server.chunk_size_bytes));
+                ui.end_row();
+                ui.label("Максимальный размер файла");
+                ui.label(format!("{} МБ", self.config.files.max_file_size_mb));
+                ui.end_row();
+                ui.label("Разрешённые каталоги");
+                ui.label(self.config.security.allowed_file_dirs.join("\n"));
+                ui.end_row();
+                ui.label("Разрешённые расширения");
+                ui.label(self.config.security.allowed_extensions.join(", "));
+                ui.end_row();
+                ui.label("Консоль");
+                ui.label(if self.config.console.enabled {
+                    "включена"
+                } else {
+                    "отключена"
+                });
+                ui.end_row();
+                ui.label("Wake-on-LAN");
+                ui.label(if self.config.wol.enabled {
+                    format!(
+                        "включён ({}:{})",
+                        self.config.wol.broadcast_address, self.config.wol.port
+                    )
+                } else {
+                    "отключён".into()
+                });
+                ui.end_row();
+                ui.label("Автоподтверждение новых ПК");
+                ui.label(if self.config.security.allow_auto_approve {
+                    "включено"
+                } else {
+                    "выключено (ручное подтверждение)"
+                });
+                ui.end_row();
+            });
+        ui.separator();
+        ui.heading("Ключ установки (install key)");
+        let current_key = self
+            .network
+            .install_key
+            .read()
+            .map(|key| key.clone())
+            .unwrap_or_default();
+        ui.horizontal(|ui| {
+            ui.label("Текущий ключ:");
+            if self.show_install_key {
+                ui.monospace(&current_key);
+            } else {
+                ui.monospace(mask_secret(&current_key));
+            }
+            if ui
+                .button(if self.show_install_key {
+                    "Скрыть"
+                } else {
+                    "Показать"
+                })
+                .clicked()
+            {
+                self.show_install_key = !self.show_install_key;
+            }
+            if ui.button("Копировать").clicked() {
+                ui.ctx().copy_text(current_key.clone());
+            }
+        });
+        ui.horizontal(|ui| {
+            if ui.button("Сгенерировать новый ключ").clicked() {
+                let new_key = fleetcontrol_shared::generate_install_key();
+                match crate::config::update_install_key(&self.config_path, &new_key) {
+                    Ok(()) => {
+                        if let Ok(mut key) = self.network.install_key.write() {
+                            *key = new_key;
+                        }
+                        self.status_message =
+                            "Install key обновлён и сохранён в server.toml. Действующие агенты не затронуты.".into();
+                    }
+                    Err(error) => {
+                        self.status_message = format!("Не удалось сохранить ключ: {error}");
+                    }
+                }
+            }
+        });
+        ui.label(RichText::new("Install key используется только для первичной регистрации новых ПК. Его ротация не влияет на уже подключённые агенты — у каждого постоянный токен.").color(Color32::YELLOW));
+        ui.separator();
+        ui.heading("TLS-сертификат сервера");
+        ui.horizontal(|ui| {
+            ui.label("SHA-256 отпечаток:");
+            ui.monospace(&self.network.server_cert_pin);
+            if ui.button("Копировать").clicked() {
+                ui.ctx().copy_text(self.network.server_cert_pin.clone());
+            }
+        });
+        ui.label("Агенты проверяют сервер по этому сертификату (pinning). При первом подключении сертификат принимается по trust-on-first-use и сохраняется в server-cert.pem рядом с agent.token; для строгой установки скопируйте server-cert.pem с сервера заранее.");
+        ui.separator();
+        ui.label("Измените server.toml и перезапустите сервер для применения остальных настроек.");
+    }
+}
+
+impl eframe::App for FleetControlApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_file_results();
+        // Периодическая очистка завершённых передач и старых консольных сессий.
+        if let Ok(mut ui) = self.shared.write() {
+            ui.prune_history();
+        }
+        self.top_panel(ctx);
+        egui::CentralPanel::default().show(ctx, |ui| match self.tab {
+            Tab::Computers => self.computers_tab(ui),
+            Tab::Files => self.files_tab(ui),
+            Tab::Bat => self.bat_tab(ui),
+            Tab::Console => self.console_tab(ui),
+            Tab::Journal => self.journal_tab(ui),
+            Tab::Settings => self.settings_tab(ui),
+        });
+        ctx.request_repaint_after(std::time::Duration::from_millis(100));
+    }
+}
+
+fn operation_view(ui: &mut egui::Ui, entry: &OperationEntry) {
+    let color = match entry.status {
+        TaskStatus::Completed => Color32::GREEN,
+        TaskStatus::Failed | TaskStatus::Rejected | TaskStatus::Timeout => Color32::RED,
+        TaskStatus::Running | TaskStatus::Queued => Color32::YELLOW,
+        TaskStatus::Cancelled => Color32::GRAY,
+    };
+    ui.group(|ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(format_local_time(entry.timestamp, "%d.%m.%Y %H:%M:%S"));
+            ui.label(&entry.operation_type);
+            ui.label(&entry.agent_id);
+            ui.label(&entry.file_name);
+            ui.label(RichText::new(entry.status.as_str()).color(color));
+            if let Some(code) = entry.exit_code {
+                ui.label(format!("exit {code}"));
+            }
+        });
+        ui.collapsing(format!("Подробности {}", entry.task_id), |ui| {
+            ui.label(&entry.details);
+            if let Some(error) = &entry.error {
+                ui.label(RichText::new(format!("Ошибка: {error}")).color(Color32::RED));
+            }
+            if !entry.stdout.is_empty() {
+                ui.label("stdout:");
+                ui.monospace(&entry.stdout);
+            }
+            if !entry.stderr.is_empty() {
+                ui.label("stderr:");
+                ui.monospace(&entry.stderr);
+            }
+        });
+    });
+}
+
+fn calculate_file_info(path: &str) -> Result<(u64, String), String> {
+    let mut file = std::fs::File::open(path).map_err(|error| error.to_string())?;
+    let size = file.metadata().map_err(|error| error.to_string())?.len();
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0_u8; 1024 * 1024];
+    loop {
+        let read = file.read(&mut buffer).map_err(|error| error.to_string())?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok((size, hex::encode(hasher.finalize())))
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const KIB: u64 = 1024;
+    const MIB: u64 = 1024 * KIB;
+    const GIB: u64 = 1024 * MIB;
+    if bytes >= GIB {
+        format!("{:.2} ГБ", bytes as f64 / GIB as f64)
+    } else if bytes >= MIB {
+        format!("{:.2} МБ", bytes as f64 / MIB as f64)
+    } else if bytes >= KIB {
+        format!("{:.1} КБ", bytes as f64 / KIB as f64)
+    } else {
+        format!("{bytes} Б")
+    }
+}
+
+fn format_local_time(time: chrono::DateTime<chrono::Utc>, format: &str) -> String {
+    time.with_timezone(&chrono::Local)
+        .format(format)
+        .to_string()
+}
+
+/// Человекочитаемый статус агента в таблице. «Включается» старше 10 минут
+/// считаем неудачной попыткой пробуждения, чтобы не вводить оператора в заблуждение.
+fn status_label(agent: &crate::state::AgentUi) -> &'static str {
+    use crate::registry::AgentStatus;
+    match agent.status {
+        AgentStatus::Pending => "Ожидает одобрения",
+        AgentStatus::Revoked => "Отозван",
+        AgentStatus::Blocked => "Заблокирован",
+        AgentStatus::Active => {
+            if agent.online {
+                "Онлайн"
+            } else if let Some(since) = agent.waking_since {
+                if Utc::now() - since > chrono::Duration::minutes(10) {
+                    "Не удалось разбудить"
+                } else {
+                    "Включается"
+                }
+            } else {
+                "Оффлайн"
+            }
+        }
+    }
+}
+
+/// Разбор аргументов по правилам Windows (CommandLineToArgvW/MSVCRT), а не Unix shell:
+/// обратный слэш в путях вроде `C:\Temp\my file.txt` не является escape-символом.
+/// Правила: `2n` слэшей перед кавычкой = n слэшей, кавычка переключает quoting;
+/// `2n+1` слэшей перед кавычкой = n слэшей и литеральная кавычка; вне кавычек
+/// слэши литеральны, пробел/табуляция разделяют аргументы.
+fn split_arguments(input: &str) -> Vec<String> {
+    let chars: Vec<char> = input.chars().collect();
+    let mut args = Vec::new();
+    let mut index = 0;
+    while index < chars.len() {
+        // Пропускаем разделители между аргументами.
+        while index < chars.len() && matches!(chars[index], ' ' | '\t') {
+            index += 1;
+        }
+        if index >= chars.len() {
+            break;
+        }
+        let mut current = String::new();
+        let mut in_quotes = false;
+        while index < chars.len() {
+            let mut backslashes = 0;
+            while index < chars.len() && chars[index] == '\\' {
+                backslashes += 1;
+                index += 1;
+            }
+            if index < chars.len() && chars[index] == '"' {
+                for _ in 0..backslashes / 2 {
+                    current.push('\\');
+                }
+                if backslashes % 2 == 1 {
+                    // Нечётное число слэшей: кавычка литеральная.
+                    current.push('"');
+                } else {
+                    in_quotes = !in_quotes;
+                }
+                index += 1;
+            } else {
+                for _ in 0..backslashes {
+                    current.push('\\');
+                }
+                if index >= chars.len() || (!in_quotes && matches!(chars[index], ' ' | '\t')) {
+                    break;
+                }
+                current.push(chars[index]);
+                index += 1;
+            }
+        }
+        args.push(current);
+    }
+    args
+}
+
+fn mask_secret(secret: &str) -> String {
+    // Считаем в символах, а не в байтах: иначе String не попадает на границу
+    // символа и обрезка многобайтовой строки вызвала бы panic.
+    let length = secret.chars().count();
+    if length <= 12 {
+        return "********".into();
+    }
+    let prefix: String = secret.chars().take(12).collect();
+    let suffix: String = secret.chars().skip(length.saturating_sub(4)).collect();
+    format!("{prefix}********{suffix}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::split_arguments;
+
+    #[test]
+    fn windows_paths_with_backslashes_survive() {
+        // shell_words разбирал бы это неправильно из-за escape-семантики Unix.
+        assert_eq!(
+            split_arguments("C:\\Temp\\file.txt /q"),
+            vec!["C:\\Temp\\file.txt", "/q"]
+        );
+    }
+
+    #[test]
+    fn quoted_path_with_spaces_is_single_argument() {
+        assert_eq!(
+            split_arguments("\"C:\\My Documents\\run.bat\" /silent"),
+            vec!["C:\\My Documents\\run.bat", "/silent"]
+        );
+    }
+
+    #[test]
+    fn escaped_quote_inside_quotes() {
+        assert_eq!(split_arguments("\"a\\\"b\""), vec!["a\"b"]);
+    }
+
+    #[test]
+    fn backslashes_before_closing_quote() {
+        // Два слэша перед кавычкой = один литеральный слэш, кавычка закрывает.
+        assert_eq!(split_arguments("\"a\\\\\""), vec!["a\\"]);
+    }
+}
