@@ -1200,7 +1200,11 @@ impl FleetControlApp {
                     .find(|agent| agent.agent_id == session.agent_id)
                     .map(|agent| (agent.display_label(), agent.hostname.as_str()))
                     .unwrap_or((session.agent_id.as_str(), ""));
-                let state_mark = if session.active { "" } else { " [закрыта]" };
+                let state_mark = if session.active {
+                    ""
+                } else {
+                    " [закрыта]"
+                };
                 ui.label(
                     RichText::new(format!(
                         "▼ {} · {} · {}{}",
