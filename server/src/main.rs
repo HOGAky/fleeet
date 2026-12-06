@@ -157,6 +157,23 @@ fn main() -> Result<()> {
     // включает её вручную на вкладке развёртывания на 15 минут; URL содержит
     // одноразовый токен (см. ui.rs / http.rs).
 
+    // Периодическая чистка консольных логов: сервер может работать неделями
+    // без перезапуска, а стартовая чистка её не покроет.
+    {
+        let log_dir = PathBuf::from(&config.logging.file)
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
+        runtime.spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(6 * 3600));
+            loop {
+                interval.tick().await;
+                cleanup_console_logs(&log_dir);
+            }
+        });
+    }
+
     {
         let network_task = network.clone();
         let ui_error = ui.clone();
@@ -356,6 +373,7 @@ fn init_logging(config: &ServerConfig) -> Option<tracing_appender::non_blocking:
         .unwrap_or("fleetcontrol-server.log");
     std::fs::create_dir_all(directory).ok();
     cleanup_old_logs(directory, file_name);
+    cleanup_console_logs(directory);
     // Дневная ротация + автоочистка старше 24 часов — как на агентах.
     let appender = tracing_appender::rolling::daily(directory, file_name);
     let (writer, guard) = tracing_appender::non_blocking(appender);
@@ -367,6 +385,35 @@ fn init_logging(config: &ServerConfig) -> Option<tracing_appender::non_blocking:
         .with_ansi(false)
         .init();
     Some(guard)
+}
+
+/// Удаляет логи консольных сессий (`console-*.log`) старше 3 суток.
+/// Каждая консольная сессия оставляет отдельный файл; без retention каталог
+/// логов превращается в свалку из сотен файлов. Аудит-записи о самих сессиях
+/// (открытие/закрытие, ввод) при этом остаются в журнале SQLite — он живёт 90 дней.
+fn cleanup_console_logs(directory: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return;
+    };
+    let max_age = std::time::Duration::from_secs(3 * 24 * 3600);
+    let now = std::time::SystemTime::now();
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().to_str().map(|n| n.to_string()) else {
+            continue;
+        };
+        if !name.starts_with("console-") || !name.ends_with(".log") {
+            continue;
+        }
+        let too_old = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|mtime| now.duration_since(mtime).ok())
+            .is_some_and(|age| age > max_age);
+        if too_old {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 /// Удаляет ротированные логи старше 24 часов (формат `server.log.YYYY-MM-DD`).

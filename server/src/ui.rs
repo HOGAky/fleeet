@@ -1093,11 +1093,18 @@ impl FleetControlApp {
             ui.horizontal(|ui| {
                 ui.label("Сессии:");
                 if ui.small_button("Очистить закрытые").clicked() {
+                    let mut removed_ids: Vec<String> = Vec::new();
                     let removed_active = if let Ok(mut state) = self.shared.write() {
                         let active_before: Vec<String> = state
                             .console_sessions
                             .values()
                             .filter(|session| session.active)
+                            .map(|session| session.session_id.clone())
+                            .collect();
+                        removed_ids = state
+                            .console_sessions
+                            .values()
+                            .filter(|session| !session.active)
                             .map(|session| session.session_id.clone())
                             .collect();
                         state.console_sessions.retain(|_, session| session.active);
@@ -1109,6 +1116,13 @@ impl FleetControlApp {
                     };
                     if removed_active {
                         self.active_console_session = None;
+                    }
+                    // Вместе с закрытыми сессиями удаляем и их лог-файлы — именно
+                    // они годами копятся в каталоге логов. Активные не трогаем.
+                    if !removed_ids.is_empty() {
+                        crate::net::delete_console_logs(&self.network, &removed_ids);
+                        self.status_message =
+                            format!("Закрытые сессии и их логи удалены: {}", removed_ids.len());
                     }
                 }
             });

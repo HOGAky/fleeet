@@ -1197,6 +1197,30 @@ fn redact_console_secrets(state: &NetworkState, text: &str) -> String {
     result
 }
 
+/// Удаляет лог-файлы перечисленных консольных сессий. Используется кнопкой
+/// «Очистить закрытые» в GUI; session_id санитизируется так же, как при записи.
+pub fn delete_console_logs(state: &NetworkState, session_ids: &[String]) {
+    let log_path = PathBuf::from(&state.config.logging.file);
+    let directory = log_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    for session_id in session_ids {
+        let safe_session: String = session_id
+            .chars()
+            .map(|ch| {
+                if ch.is_ascii_alphanumeric() || ch == '-' {
+                    ch
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let _ = std::fs::remove_file(directory.join(format!("console-{safe_session}.log")));
+    }
+}
+
 fn append_console_log(state: &NetworkState, session_id: &str, data: &str) {
     let data = &redact_console_secrets(state, data);
     let log_path = PathBuf::from(&state.config.logging.file);
