@@ -115,15 +115,22 @@ Write-Output ("Free GB now: " + [math]::Round($after/1GB, 1))"#,
             id: "fc-agent-update",
             category: "FleetControl",
             name: "Обновить агент FleetControl",
-            description: "Обновляет службу агента на новую версию. ПЕРЕД ЗАПУСКОМ: отправьте свежий fleetcontrol-agent.exe на ПК как C:\\ProgramData\\FleetControl\\files\\agent-new.exe (вкладка «Отправка файлов», без запуска). Скрипт запускает отдельный скрытый процесс, который останавливает службу, подменяет agent.exe и снова её запускает — ПК переподключится сам через несколько секунд. Путь службы определяется автоматически, нестандартный каталог установки не мешает.",
+            description: "Обновляет службу агента на новую версию. ПЕРЕД ЗАПУСКОМ: отправьте свежий fleetcontrol-agent.exe на ПК через вкладку «Отправка файлов» (путь назначения можно оставить пустым, запуск после загрузки — выключен). Скрипт запускает отдельный скрытый процесс, который останавливает службу, подменяет agent.exe и снова её запускает — ПК переподключится сам через несколько секунд. Путь службы определяется автоматически, нестандартный каталог установки не мешает.",
             shell: Shell::PowerShell,
             dangerous: false,
-            script: r#"$new = 'C:\ProgramData\FleetControl\files\agent-new.exe'
-if (-not (Test-Path $new)) {
-    Write-Output 'ERROR: agent-new.exe not found. Send fleetcontrol-agent.exe to this PC first:'
-    Write-Output 'File transfer tab -> destination C:\ProgramData\FleetControl\files\agent-new.exe, no run-after.'
+            script: r#"$dir = 'C:\ProgramData\FleetControl\files'
+# Принимаем оба варианта имени: agent-new.exe (если указали путь назначения)
+# или fleetcontrol-agent.exe (если путь оставили пустым — файл упал с исходным именем).
+$new = $null
+foreach ($candidate in @("$dir\agent-new.exe", "$dir\fleetcontrol-agent.exe")) {
+    if (Test-Path $candidate) { $new = $candidate; break }
+}
+if (-not $new) {
+    Write-Output 'ERROR: new agent binary not found in' $dir
+    Write-Output 'Send fleetcontrol-agent.exe to this PC first (file transfer tab, no run-after).'
     exit 1
 }
+Write-Output "Staged update file: $new"
 $svc = (Get-CimInstance Win32_Service -Filter "Name='FleetControlAgent'" -ErrorAction SilentlyContinue).PathName
 $target = $null
 if ($svc) {
