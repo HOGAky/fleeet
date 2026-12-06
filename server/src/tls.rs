@@ -92,7 +92,7 @@ fn restrict_file_acl(path: &Path) {
     if !cfg!(windows) || !path.exists() {
         return;
     }
-    let result = std::process::Command::new("icacls")
+    let result = crate::setup::hidden_command("icacls")
         .arg(path)
         .args([
             "/inheritance:r",

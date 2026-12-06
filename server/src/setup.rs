@@ -8,6 +8,20 @@ pub const DATA_DIR: &str = r"C:\ProgramData\FleetControl";
 #[cfg(embedded_agent)]
 pub const EMBEDDED_AGENT: &[u8] = include_bytes!("../resources/agent.exe");
 
+/// Команда без консольного окна: сервер — GUI-приложение, и без флага
+/// CREATE_NO_WINDOW каждый вызов sc/netsh/icacls мигал бы консолью на рабочем
+/// столе администратора.
+pub fn hidden_command(program: &str) -> std::process::Command {
+    let mut command = std::process::Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+}
+
 pub fn has_embedded_agent() -> bool {
     cfg!(embedded_agent)
 }
@@ -40,7 +54,7 @@ fn find_agent_binary_on_disk() -> Option<PathBuf> {
 
 /// Проверка прав администратора: `net session` доступна только с повышением.
 fn is_elevated() -> bool {
-    std::process::Command::new("net")
+    hidden_command("net")
         .args(["session"])
         .output()
         .map(|output| output.status.success())
@@ -127,7 +141,7 @@ pub fn auto_install() -> SetupReport {
     ensure_firewall_rule("FleetControl Installer", 9001);
 
     // Автозапуск GUI сервера при входе администратора.
-    let task = std::process::Command::new("schtasks")
+    let task = hidden_command("schtasks")
         .args([
             "/create",
             "/f",
@@ -154,7 +168,7 @@ pub fn auto_install() -> SetupReport {
 /// Идемпотентно создаёт правило брандмауэра для входящего TCP-порта.
 /// Требует прав администратора; при их отсутствии тихо возвращает false.
 pub fn ensure_firewall_rule(rule_name: &str, port: u16) -> bool {
-    let _ = std::process::Command::new("netsh")
+    let _ = hidden_command("netsh")
         .args([
             "advfirewall",
             "firewall",
@@ -163,7 +177,7 @@ pub fn ensure_firewall_rule(rule_name: &str, port: u16) -> bool {
             &format!("name={rule_name}"),
         ])
         .output();
-    std::process::Command::new("netsh")
+    hidden_command("netsh")
         .args([
             "advfirewall",
             "firewall",

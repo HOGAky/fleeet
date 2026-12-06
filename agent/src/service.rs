@@ -2,6 +2,18 @@ use anyhow::Result;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// Процессы-помощники не должны мигать консольными окнами.
+fn hidden_command(program: &str) -> Command {
+    let mut command = Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+}
+
 pub const SERVICE_NAME: &str = "FleetControlAgent";
 pub const INSTALL_DIR: &str = r"C:\Program Files\FleetControl";
 pub const PROGRAM_DATA_DIR: &str = r"C:\ProgramData\FleetControl";
@@ -63,7 +75,7 @@ pub fn install_service(current_exe: &Path) -> Result<()> {
         let config = crate::config::AgentConfig::default();
         std::fs::write(&config_path, toml::to_string_pretty(&config)?)?;
     }
-    let _ = Command::new("icacls")
+    let _ = hidden_command("icacls")
         .arg(&config_path)
         .args(["/inheritance:r", "/grant", "*S-1-5-32-544:F", "*S-1-5-18:F"])
         .output();
@@ -108,7 +120,7 @@ pub fn uninstall_service() -> Result<()> {
 }
 
 fn run_sc(args: &[&str]) -> Result<()> {
-    let output = Command::new("sc.exe").args(args).output()?;
+    let output = hidden_command("sc.exe").args(args).output()?;
     if output.status.success() {
         return Ok(());
     }

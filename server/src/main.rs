@@ -56,6 +56,7 @@ fn main() -> Result<()> {
             setup_messages = report.messages;
         }
     }
+    cleanup_stale_preset_files();
     let config_path = args.config.unwrap_or_else(default_config_path);
     let config = Arc::new(load_or_create(&config_path)?);
     let _log_guard = init_logging(&config);
@@ -364,7 +365,9 @@ fn init_logging(config: &ServerConfig) -> Option<tracing_appender::non_blocking:
         .and_then(|name| name.to_str())
         .unwrap_or("fleetcontrol-server.log");
     std::fs::create_dir_all(directory).ok();
-    let appender = tracing_appender::rolling::never(directory, file_name);
+    cleanup_old_logs(directory, file_name);
+    // Дневная ротация + автоочистка старше 24 часов — как на агентах.
+    let appender = tracing_appender::rolling::daily(directory, file_name);
     let (writer, guard) = tracing_appender::non_blocking(appender);
     let filter =
         EnvFilter::try_new(&config.logging.level).unwrap_or_else(|_| EnvFilter::new("info"));
@@ -374,4 +377,57 @@ fn init_logging(config: &ServerConfig) -> Option<tracing_appender::non_blocking:
         .with_ansi(false)
         .init();
     Some(guard)
+}
+
+/// Удаляет ротированные логи старше 24 часов (формат `server.log.YYYY-MM-DD`).
+fn cleanup_old_logs(directory: &std::path::Path, file_name: &str) {
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return;
+    };
+    let max_age = std::time::Duration::from_secs(24 * 3600);
+    let now = std::time::SystemTime::now();
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().to_str().map(|n| n.to_string()) else {
+            continue;
+        };
+        if !name.starts_with(&format!("{file_name}.")) {
+            continue;
+        }
+        let too_old = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|mtime| now.duration_since(mtime).ok())
+            .is_some_and(|age| age > max_age);
+        if too_old {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Удаляет временные файлы пресетов (fc-preset-*.bat) старше часа из temp.
+/// Удалять их сразу после постановки передачи нельзя: файлы читаются лениво
+/// по ходу рассылки, была бы гонка. Поэтому чистим при старте сервера.
+fn cleanup_stale_preset_files() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    let now = std::time::SystemTime::now();
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().to_str().map(|n| n.to_string()) else {
+            continue;
+        };
+        if !name.starts_with("fc-preset-") {
+            continue;
+        }
+        let stale = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|mtime| now.duration_since(mtime).ok())
+            .is_some_and(|age| age > std::time::Duration::from_secs(3600));
+        if stale {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
