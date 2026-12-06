@@ -115,13 +115,13 @@ Write-Output ("Free GB now: " + [math]::Round($after/1GB, 1))"#,
             id: "fc-agent-update",
             category: "FleetControl",
             name: "Обновить агент FleetControl",
-            description: "Обновляет службу агента на новую версию. ПЕРЕД ЗАПУСКОМ: отправьте свежий fleetcontrol-agent.exe на ПК как C:\\ProgramData\\FleetControl\\agent-new.exe (вкладка «Отправка файлов», без запуска). Скрипт запускает отдельный скрытый процесс, который останавливает службу, подменяет agent.exe и снова её запускает — ПК переподключится сам через несколько секунд. Путь службы определяется автоматически, нестандартный каталог установки не мешает.",
+            description: "Обновляет службу агента на новую версию. ПЕРЕД ЗАПУСКОМ: отправьте свежий fleetcontrol-agent.exe на ПК как C:\\ProgramData\\FleetControl\\files\\agent-new.exe (вкладка «Отправка файлов», без запуска). Скрипт запускает отдельный скрытый процесс, который останавливает службу, подменяет agent.exe и снова её запускает — ПК переподключится сам через несколько секунд. Путь службы определяется автоматически, нестандартный каталог установки не мешает.",
             shell: Shell::PowerShell,
             dangerous: false,
-            script: r#"$new = 'C:\ProgramData\FleetControlgent-new.exe'
+            script: r#"$new = 'C:\ProgramData\FleetControl\files\agent-new.exe'
 if (-not (Test-Path $new)) {
     Write-Output 'ERROR: agent-new.exe not found. Send fleetcontrol-agent.exe to this PC first:'
-    Write-Output 'File transfer tab -> destination C:\ProgramData\FleetControlgent-new.exe, no run-after.'
+    Write-Output 'File transfer tab -> destination C:\ProgramData\FleetControl\files\agent-new.exe, no run-after.'
     exit 1
 }
 $svc = (Get-CimInstance Win32_Service -Filter "Name='FleetControlAgent'" -ErrorAction SilentlyContinue).PathName
@@ -130,7 +130,7 @@ if ($svc) {
     # bin path format: "<exe>" --service --config "<config>"
     if ($svc -match '^"([^"]+)"') { $target = $Matches[1] } else { $target = ($svc -split ' --service')[0].Trim('"') }
 }
-if (-not $target -or -not (Test-Path $target)) { $target = 'C:\Program Files\FleetControlgent.exe' }
+if (-not $target -or -not (Test-Path $target)) { $target = 'C:\Program Files\FleetControl\agent.exe' }
 Write-Output "Service binary: $target"
 # Отдельный скрытый процесс: когда служба остановится, агент умрёт вместе с ЭТИМ
 # скриптом — поэтому подмену делает независимый cmd, запущенный через Start-Process.
