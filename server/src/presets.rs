@@ -110,6 +110,35 @@ Write-Output ("Free GB now: " + [math]::Round($after/1GB, 1))"#,
             dangerous: false,
             script: "@echo off\r\nrem === GAME UPDATE TEMPLATE - edit paths for your PCs ===\r\nrem Steam: force update of all installed games\r\nrem \"C:\\Program Files (x86)\\Steam\\steam.exe\" -silent -shutdown\r\nrem timeout /t 5\r\nrem start \"\" \"C:\\Program Files (x86)\\Steam\\steam.exe\" steam://open/downloads\r\nrem\r\nrem Epic Games Launcher: check updates\r\nrem start \"\" \"C:\\Program Files (x86)\\Epic Games\\Launcher\\Portal\\Binaries\\Win32\\EpicGamesLauncher.exe\"\r\nrem\r\nrem Manual copy update example: sync game folder from a master PC share\r\nrem robocopy \\\\SERVER\\Games\\CS16 \"D:\\Games\\CS16\" /MIR /R:2 /W:5\r\nrem\r\necho EDIT THIS SCRIPT BEFORE USE - it does nothing as-is\r\n",
         },
+        // ---------- FleetControl ----------
+        Preset {
+            id: "fc-agent-update",
+            category: "FleetControl",
+            name: "Обновить агент FleetControl",
+            description: "Обновляет службу агента на новую версию. ПЕРЕД ЗАПУСКОМ: отправьте свежий fleetcontrol-agent.exe на ПК как C:\\ProgramData\\FleetControl\\agent-new.exe (вкладка «Отправка файлов», без запуска). Скрипт запускает отдельный скрытый процесс, который останавливает службу, подменяет agent.exe и снова её запускает — ПК переподключится сам через несколько секунд. Путь службы определяется автоматически, нестандартный каталог установки не мешает.",
+            shell: Shell::PowerShell,
+            dangerous: false,
+            script: r#"$new = 'C:\ProgramData\FleetControlgent-new.exe'
+if (-not (Test-Path $new)) {
+    Write-Output 'ERROR: agent-new.exe not found. Send fleetcontrol-agent.exe to this PC first:'
+    Write-Output 'File transfer tab -> destination C:\ProgramData\FleetControlgent-new.exe, no run-after.'
+    exit 1
+}
+$svc = (Get-CimInstance Win32_Service -Filter "Name='FleetControlAgent'" -ErrorAction SilentlyContinue).PathName
+$target = $null
+if ($svc) {
+    # bin path format: "<exe>" --service --config "<config>"
+    if ($svc -match '^"([^"]+)"') { $target = $Matches[1] } else { $target = ($svc -split ' --service')[0].Trim('"') }
+}
+if (-not $target -or -not (Test-Path $target)) { $target = 'C:\Program Files\FleetControlgent.exe' }
+Write-Output "Service binary: $target"
+# Отдельный скрытый процесс: когда служба остановится, агент умрёт вместе с ЭТИМ
+# скриптом — поэтому подмену делает независимый cmd, запущенный через Start-Process.
+$cmd = "timeout /t 2 /nobreak >nul & net stop FleetControlAgent & copy /y `"$new`" `"$target`" >nul & net start FleetControlAgent & del `"$new`""
+Start-Process cmd.exe -ArgumentList "/c $cmd" -WindowStyle Hidden
+Write-Output 'Update scheduled: in a few seconds the service restarts and the PC reconnects.'
+Write-Output 'If the PC does not come back online in a minute - check the service manually.'"#,
+        },
         // ---------- Игры / SteamCMD ----------
         Preset {
             id: "game-steamcmd-install",
