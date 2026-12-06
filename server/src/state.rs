@@ -213,7 +213,43 @@ impl UiState {
 /// перерисовки строки) заменяем на LF — перерисовку в текстовом виджете всё равно
 /// не воспроизвести, а склейка хуже.
 fn normalize_console_text(input: &str) -> String {
-    input.replace("\r\n", "\n").replace('\r', "\n")
+    let unified = input.replace("\r\n", "\n");
+    if !unified.contains('\r') {
+        return unified;
+    }
+    // Одиночный \r — возврат каретки: терминал откатывает курсор в начало строки,
+    // и следующий текст пишется ПОВЕРХ. Так работают прогресс-бары Invoke-WebRequest,
+    // steamcmd и им подобные. Раньше мы заменяли \r на \n — и каждый тик прогресса
+    // становился новой строкой: секунды скачивания превращались в сотни строк мусора,
+    // консолью было невозможно пользоваться. Здесь эмулируем перезапись как в
+    // терминале: видно только последнее состояние строки прогресса.
+    let mut out: Vec<char> = Vec::with_capacity(unified.len());
+    let mut cursor = 0_usize;
+    let mut line_start = 0_usize;
+    for ch in unified.chars() {
+        match ch {
+            '\r' => cursor = line_start,
+            '\n' => {
+                // Если перевод строки пришёл посреди перезаписи, хвост за курсором —
+                // остатки старой, более длинной версии строки: отрезаем.
+                if cursor < out.len() {
+                    out.truncate(cursor);
+                }
+                out.push('\n');
+                cursor = out.len();
+                line_start = cursor;
+            }
+            _ => {
+                if cursor == out.len() {
+                    out.push(ch);
+                } else {
+                    out[cursor] = ch;
+                }
+                cursor += 1;
+            }
+        }
+    }
+    out.into_iter().collect()
 }
 
 fn strip_ansi_codes(input: &str) -> String {
@@ -264,5 +300,24 @@ mod tests {
     #[test]
     fn strips_csi_sequences() {
         assert_eq!(strip_ansi_codes("ok\u{1b}[1;31mred\u{1b}[0m"), "okred");
+    }
+
+    #[test]
+    fn carriage_return_overwrites_progress_line() {
+        use super::normalize_console_text;
+        // Прогресс-бар: перерисовки схлопываются в последнее состояние.
+        assert_eq!(
+            normalize_console_text("load: 10%\rload: 55%\rload: 100%\n"),
+            "load: 100%\n"
+        );
+        // CRLF не должен трактоваться как перерисовка.
+        assert_eq!(normalize_console_text("a\r\nb\r\n"), "a\nb\n");
+        // Хвост более длинной старой версии строки отрезается при переводе строки.
+        assert_eq!(normalize_console_text("abcdef\rxYz\n"), "xYz\n");
+        // Первая строка без прогресса не страдает.
+        assert_eq!(
+            normalize_console_text("first line\nprogress 1%\rprogress 2%\n"),
+            "first line\nprogress 2%\n"
+        );
     }
 }

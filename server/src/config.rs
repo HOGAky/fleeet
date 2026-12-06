@@ -174,7 +174,7 @@ impl Default for ServerConfig {
             console: ConsoleSection {
                 enabled: true,
                 max_sessions: 20,
-                idle_timeout_sec: 300,
+                idle_timeout_sec: 900,
             },
             logging: LoggingSection {
                 file: "fleetcontrol-server.log".into(),

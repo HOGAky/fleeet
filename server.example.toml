@@ -25,7 +25,7 @@ max_output_bytes = 1048576
 [console]
 enabled = true
 max_sessions = 20
-idle_timeout_sec = 300
+idle_timeout_sec = 900
 
 [logging]
 file = "D:\\syscont\\testdata\\logs\\server.log"

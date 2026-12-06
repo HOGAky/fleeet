@@ -1173,7 +1173,18 @@ impl FleetControlApp {
             .filter(|session| session.active)
             .cloned()
             .collect();
-        let broadcast_multi = self.console_broadcast && active_sessions.len() > 1;
+        // Панели: активные сессии + недавно закрытые, у которых есть вывод.
+        // Иначе при закрытии сессии (например idle-timeout) её вывод исчезал
+        // из режима трансляции целиком — «консоль пропадала» вместе с результатами.
+        let mut panel_sessions: Vec<_> = active_sessions.clone();
+        let mut closed_with_output: Vec<_> = sessions
+            .iter()
+            .filter(|session| !session.active && !session.output.is_empty())
+            .cloned()
+            .collect();
+        closed_with_output.sort_by_key(|session| std::cmp::Reverse(session.opened_at));
+        panel_sessions.extend(closed_with_output.into_iter().take(4));
+        let broadcast_multi = self.console_broadcast && panel_sessions.len() > 1;
         if broadcast_multi {
             ui.label(
                 RichText::new(format!(
@@ -1183,15 +1194,19 @@ impl FleetControlApp {
                 .color(Color32::YELLOW)
                 .small(),
             );
-            for session in &active_sessions {
+            for session in &panel_sessions {
                 let (label, hostname) = agents
                     .iter()
                     .find(|agent| agent.agent_id == session.agent_id)
                     .map(|agent| (agent.display_label(), agent.hostname.as_str()))
                     .unwrap_or((session.agent_id.as_str(), ""));
+                let state_mark = if session.active { "" } else { " [закрыта]" };
                 ui.label(
-                    RichText::new(format!("▼ {} · {} · {}", label, hostname, session.shell))
-                        .strong(),
+                    RichText::new(format!(
+                        "▼ {} · {} · {}{}",
+                        label, hostname, session.shell, state_mark
+                    ))
+                    .strong(),
                 );
                 let mut text = if session.output.is_empty() {
                     "(пока нет вывода)".to_string()

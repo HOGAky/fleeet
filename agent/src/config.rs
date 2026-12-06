@@ -126,7 +126,7 @@ impl Default for AgentConfig {
                 enabled: false,
                 default_shell: "cmd".into(),
                 allowed_shells: vec!["cmd".into(), "powershell".into()],
-                idle_timeout_sec: 300,
+                idle_timeout_sec: 900,
                 max_sessions: 2,
             },
             logging: LoggingSection {

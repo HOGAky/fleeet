@@ -96,6 +96,7 @@ impl ConsoleManager {
         {
             let session_id = session_id.clone();
             let outbound = outbound.clone();
+            let last_activity_reader = last_activity.clone();
             thread::spawn(move || {
                 let mut buffer = [0_u8; 8192];
                 // Декодер сохраняет незавершённые UTF-8 байты между чанками,
@@ -106,6 +107,10 @@ impl ConsoleManager {
                         Ok(0) => break,
                         Ok(read) => {
                             respond_to_terminal_queries(&writer_for_responses, &buffer[..read]);
+                            // Вывод — тоже активность: иначе консоль с долгой командой
+                            // (скачивание игры, chkdsk) убивалась бы idle-timeout-ом
+                            // посреди работы, хотя оператор видит живой вывод.
+                            last_activity_reader.store(now_epoch(), Ordering::Relaxed);
                             let data = decoder.decode(&buffer[..read]);
                             if data.is_empty() {
                                 continue;
