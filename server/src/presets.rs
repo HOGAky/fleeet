@@ -110,6 +110,35 @@ Write-Output ("Free GB now: " + [math]::Round($after/1GB, 1))"#,
             dangerous: false,
             script: "@echo off\r\nrem === GAME UPDATE TEMPLATE - edit paths for your PCs ===\r\nrem Steam: force update of all installed games\r\nrem \"C:\\Program Files (x86)\\Steam\\steam.exe\" -silent -shutdown\r\nrem timeout /t 5\r\nrem start \"\" \"C:\\Program Files (x86)\\Steam\\steam.exe\" steam://open/downloads\r\nrem\r\nrem Epic Games Launcher: check updates\r\nrem start \"\" \"C:\\Program Files (x86)\\Epic Games\\Launcher\\Portal\\Binaries\\Win32\\EpicGamesLauncher.exe\"\r\nrem\r\nrem Manual copy update example: sync game folder from a master PC share\r\nrem robocopy \\\\SERVER\\Games\\CS16 \"D:\\Games\\CS16\" /MIR /R:2 /W:5\r\nrem\r\necho EDIT THIS SCRIPT BEFORE USE - it does nothing as-is\r\n",
         },
+        // ---------- Игры / SteamCMD ----------
+        Preset {
+            id: "game-steamcmd-install",
+            category: "Игры",
+            name: "Установить SteamCMD",
+            description: "Создаёт C:\\steamcmd, скачивает официальный steamcmd.zip с серверов Valve, распаковывает и выполняет первый запуск для самообновления. Ничего не удаляет. После установки используйте пресет «Обновить игру (SteamCMD)».",
+            shell: Shell::PowerShell,
+            dangerous: false,
+            script: r#"$dir = 'C:\steamcmd'
+if (Test-Path "$dir\steamcmd.exe") { Write-Output 'SteamCMD already installed, checking bootstrap...' } else {
+    New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    Write-Output 'Downloading steamcmd.zip from Valve...'
+    Invoke-WebRequest -Uri 'https://steamcdn-a.akamaihd.net/client/installer/steamcmd.zip' -OutFile "$dir\steamcmd.zip" -UseBasicParsing
+    Expand-Archive -Path "$dir\steamcmd.zip" -DestinationPath $dir -Force
+    Remove-Item "$dir\steamcmd.zip" -Force
+}
+Write-Output 'Bootstrap run (self-update, may take a minute)...'
+& "$dir\steamcmd.exe" +quit
+Write-Output 'Done. SteamCMD is in C:\steamcmd'"#,
+        },
+        Preset {
+            id: "game-steamcmd-update",
+            category: "Игры",
+            name: "Обновить игру (SteamCMD) — шаблон",
+            description: "ШАБЛОН — отредактируйте app id и пути перед запуском. SteamCMD скачивает СЕРВЕРНЫЕ сборки игр по app id, большинство — анонимно, без аккаунта. Обычные клиентские игры обновляются через Steam-клиент, а не steamcmd. Таймаут ставьте большой (3600+) — игры весят гигабайты.",
+            shell: Shell::Cmd,
+            dangerous: false,
+            script: "@echo off\r\nrem === STEAMCMD GAME UPDATE TEMPLATE - edit before use ===\r\nrem Order matters: +force_install_dir FIRST, then +login, then +app_update.\r\nrem 'validate' re-checks all files but RESTORES edited stock configs.\r\nrem Look for 'Success! App N fully installed' in output; exit code is unreliable.\r\nrem\r\nrem Common dedicated server app ids:\r\nrem   730     Counter-Strike 2\r\nrem   232330  Counter-Strike: Source\r\nrem   232250  Team Fortress 2\r\nrem   4020    Garry's Mod\r\nrem   222860  Left 4 Dead 2\r\nrem   258550  Rust\r\nrem   90      Half-Life dedicated server (base for CS 1.6)\r\nrem\r\nrem Example - Counter-Strike 2 server (remove 'rem' after editing path):\r\nrem C:\\steamcmd\\steamcmd.exe +force_install_dir \"D:\\Games\\cs2-server\" +login anonymous +app_update 730 validate +quit\r\nrem\r\nrem Example - Counter-Strike 1.6 (needs +app_set_config for the mod):\r\nrem C:\\steamcmd\\steamcmd.exe +force_install_dir \"D:\\Games\\hlds\" +login anonymous +app_set_config 90 mod cstrike +app_update 90 validate +quit\r\nrem\r\nrem Update WITHOUT validate (faster, keeps custom configs):\r\nrem C:\\steamcmd\\steamcmd.exe +force_install_dir \"D:\\Games\\cs2-server\" +login anonymous +app_update 730 +quit\r\nrem\r\necho EDIT THIS SCRIPT BEFORE USE - it does nothing as-is\r\n",
+        },
         // ---------- Диски ----------
         Preset {
             id: "disk-repair-raw",

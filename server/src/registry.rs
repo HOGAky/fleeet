@@ -44,6 +44,9 @@ pub struct AgentRecord {
     pub status: AgentStatus,
     pub created_at: DateTime<Utc>,
     pub last_seen: Option<DateTime<Utc>>,
+    /// Пользовательская метка ПК («ряд 1, место 3» и т.п.) — задаётся администратором
+    /// в GUI, хранится только на сервере. Пустая = не задана, показывается agent_id.
+    pub display_name: String,
 }
 
 #[derive(Clone)]
@@ -82,6 +85,13 @@ impl Registry {
             );
             "#,
         )?;
+        // Миграция: колонка display_name появилась позже CREATE TABLE. ADD COLUMN
+        // идемпотентно-игнорируем: ошибка 'duplicate column name' означает, что
+        // миграция уже применена, — это штатная ситуация, а не сбой.
+        let _ = connection.execute(
+            "ALTER TABLE agents ADD COLUMN display_name TEXT NOT NULL DEFAULT ''",
+            [],
+        );
         Ok(Self {
             connection: Arc::new(Mutex::new(connection)),
         })
@@ -93,8 +103,8 @@ impl Registry {
             .lock()
             .map_err(|_| anyhow::anyhow!("registry lock poisoned"))?;
         connection.execute(
-            "INSERT INTO agents(agent_id, token_hash, hostname, mac_address, last_ip, agent_version, os, status, created_at, last_seen)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+            "INSERT INTO agents(agent_id, token_hash, hostname, mac_address, last_ip, agent_version, os, status, created_at, last_seen, display_name)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
              ON CONFLICT(agent_id) DO UPDATE SET
                 token_hash=excluded.token_hash,
                 hostname=excluded.hostname,
@@ -115,6 +125,7 @@ impl Registry {
                 record.status.as_str(),
                 record.created_at.to_rfc3339(),
                 record.last_seen.map(|time| time.to_rfc3339()),
+                record.display_name,
             ],
         )
         .context("upsert agent registry record")?;
@@ -155,7 +166,7 @@ impl Registry {
         let connection = self.connection.lock().ok()?;
         connection
             .query_row(
-                "SELECT agent_id, token_hash, hostname, mac_address, last_ip, agent_version, os, status, created_at, last_seen
+                "SELECT agent_id, token_hash, hostname, mac_address, last_ip, agent_version, os, status, created_at, last_seen, display_name
                  FROM agents WHERE agent_id=?1",
                 params![agent_id],
                 record_from_row,
@@ -168,7 +179,7 @@ impl Registry {
             return Vec::new();
         };
         let mut stmt = match connection.prepare(
-            "SELECT agent_id, token_hash, hostname, mac_address, last_ip, agent_version, os, status, created_at, last_seen
+            "SELECT agent_id, token_hash, hostname, mac_address, last_ip, agent_version, os, status, created_at, last_seen, display_name
              FROM agents ORDER BY agent_id",
         ) {
             Ok(stmt) => stmt,
@@ -177,6 +188,26 @@ impl Registry {
         let rows = stmt.query_map([], record_from_row);
         rows.map(|rows| rows.flatten().collect())
             .unwrap_or_default()
+    }
+
+    /// Сохраняет пользовательскую метку ПК. Пустая строка = сброс метки.
+    /// Обрезается до 64 символов — это подпись в списке, а не документ.
+    pub fn set_display_name(&self, agent_id: &str, display_name: &str) -> Result<()> {
+        let trimmed: String = display_name.trim().chars().take(64).collect();
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|_| anyhow::anyhow!("registry lock poisoned"))?;
+        let affected = connection
+            .execute(
+                "UPDATE agents SET display_name=?2 WHERE agent_id=?1",
+                params![agent_id, trimmed],
+            )
+            .context("update agent display name")?;
+        if affected == 0 {
+            anyhow::bail!("agent {agent_id} not found in registry");
+        }
+        Ok(())
     }
 
     pub fn set_status(&self, agent_id: &str, status: AgentStatus) -> Result<()> {
@@ -287,6 +318,7 @@ fn record_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentRecord> {
         status: AgentStatus::parse(&status),
         created_at: parse_time(&created_at),
         last_seen: last_seen.map(|value| parse_time(&value)),
+        display_name: row.get(10).unwrap_or_default(),
     })
 }
 
@@ -320,6 +352,7 @@ mod tests {
             status: AgentStatus::Pending,
             created_at: Utc::now(),
             last_seen: None,
+            display_name: String::new(),
         };
         registry.upsert_enrolled(&record).unwrap();
         let loaded = registry.get("pc-test").unwrap();
@@ -340,6 +373,22 @@ mod tests {
         let loaded = registry.get("pc-test").unwrap();
         assert_eq!(loaded.last_ip, "192.168.1.6");
         assert_eq!(loaded.mac_address.as_deref(), Some("AA:BB:CC:DD:EE:FF"));
+        // Метка: сохранение, обрезка по длине, выживание после upsert, ошибка на чужом id.
+        assert!(loaded.display_name.is_empty());
+        registry.set_display_name("pc-test", "ПК-7").unwrap();
+        assert_eq!(registry.get("pc-test").unwrap().display_name, "ПК-7");
+        let long_name = "x".repeat(200);
+        registry.set_display_name("pc-test", &long_name).unwrap();
+        assert_eq!(registry.get("pc-test").unwrap().display_name.len(), 64);
+        registry.set_display_name("pc-test", "").unwrap();
+        assert!(registry.get("pc-test").unwrap().display_name.is_empty());
+        assert!(registry.set_display_name("pc-ghost", "x").is_err());
+        registry.upsert_enrolled(&record).unwrap();
+        assert!(registry.get("pc-test").unwrap().display_name.is_empty());
+        registry.set_display_name("pc-test", "ряд 2").unwrap();
+        registry.upsert_enrolled(&record).unwrap();
+        // ON CONFLICT не трогает display_name: метка администратора переживает re-enrollment.
+        assert_eq!(registry.get("pc-test").unwrap().display_name, "ряд 2");
         registry.remove("pc-test").unwrap();
         assert!(registry.get("pc-test").is_none());
         drop(registry);

@@ -443,6 +443,12 @@ where
                 tracing::error!(%error, %agent_id, "registry touch failed after enrollment");
             }
             if let Ok(mut ui) = state.ui.write() {
+                // Метку администратора не затираем: при re-enrollment она должна выжить.
+                let preserved_name = ui
+                    .agents
+                    .get(&agent_id)
+                    .map(|agent| agent.display_name.clone())
+                    .unwrap_or_default();
                 ui.agents.insert(
                     agent_id.clone(),
                     AgentUi {
@@ -459,6 +465,7 @@ where
                         active_task: None,
                         last_result: None,
                         waking_since: None,
+                        display_name: preserved_name,
                     },
                 );
             }
@@ -511,6 +518,7 @@ where
             status: AgentStatus::Active,
             created_at: Utc::now(),
             last_seen: Some(Utc::now()),
+            display_name: String::new(),
         });
         if let Err(error) = upsert_result {
             tracing::error!(%error, %agent_id, "registry upsert failed for legacy agent");
@@ -578,9 +586,9 @@ where
         tracing::error!(%error, %agent_id, "registry touch failed");
     }
     let now = Utc::now();
-    let registry_status = state
-        .registry
-        .get(&agent_id)
+    let registry_record = state.registry.get(&agent_id);
+    let registry_status = registry_record
+        .as_ref()
         .map(|record| record.status)
         .unwrap_or(AgentStatus::Active);
     if let Ok(mut ui) = state.ui.write() {
@@ -600,6 +608,10 @@ where
                 active_task: None,
                 last_result: None,
                 waking_since: None,
+                display_name: registry_record
+                    .as_ref()
+                    .map(|record| record.display_name.clone())
+                    .unwrap_or_default(),
             },
         );
     }
@@ -1384,6 +1396,7 @@ fn authenticate(
             status,
             created_at: Utc::now(),
             last_seen: None,
+            display_name: String::new(),
         })
     };
     if let Err(error) = write_result {
@@ -1638,6 +1651,35 @@ pub async fn rotate_agent_token(state: &NetworkState, agent_id: &str) -> Result<
 }
 
 /// Удалить ПК из реестра полностью.
+/// Сохраняет пользовательскую метку ПК: в реестр (SQLite) и в живое состояние UI.
+/// Метка хранится только на сервере — агент о ней не знает, протокол не меняется.
+pub fn set_display_name(state: &NetworkState, agent_id: &str, display_name: &str) -> Result<()> {
+    state.registry.set_display_name(agent_id, display_name)?;
+    if let Ok(mut ui) = state.ui.write() {
+        if let Some(agent) = ui.agents.get_mut(agent_id) {
+            agent.display_name = display_name.trim().chars().take(64).collect();
+        }
+    }
+    state.record_operation(OperationEntry {
+        timestamp: Utc::now(),
+        operation_type: "rename".into(),
+        agent_id: agent_id.to_string(),
+        task_id: format!("rename-{}", Uuid::new_v4()),
+        file_name: String::new(),
+        status: TaskStatus::Completed,
+        exit_code: None,
+        stdout: String::new(),
+        stderr: String::new(),
+        error: None,
+        details: if display_name.trim().is_empty() {
+            "Метка ПК сброшена".to_string()
+        } else {
+            format!("ПК подписан как «{}»", display_name.trim())
+        },
+    });
+    Ok(())
+}
+
 pub fn remove_agent(state: &NetworkState, agent_id: &str) {
     if let Some(connection) = state.agents.get(agent_id) {
         let _ = connection.close.send(true);

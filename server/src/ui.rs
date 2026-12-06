@@ -94,6 +94,8 @@ pub struct FleetControlApp {
     deploy_password: String,
     deploy_selected: HashSet<std::net::Ipv4Addr>,
     installer_share: Option<InstallerShareState>,
+    /// Редактирование метки ПК в таблице: (agent_id, текущий текст поля).
+    alias_editing: Option<(String, String)>,
 }
 
 /// Состояние временной HTTP-раздачи установщика: выключена по умолчанию,
@@ -138,7 +140,7 @@ impl FleetControlApp {
             bat_timeout: default_timeout,
             bat_send_first: true,
             console_targets: Default::default(),
-            console_broadcast: false,
+            console_broadcast: true,
             preset_selected: None,
             preset_confirm: None,
             console_shell: "cmd".into(),
@@ -173,6 +175,7 @@ impl FleetControlApp {
             deploy_password: String::new(),
             deploy_selected: HashSet::new(),
             installer_share: None,
+            alias_editing: None,
         }
     }
 
@@ -301,11 +304,12 @@ impl FleetControlApp {
         ScrollArea::vertical().show(ui, |ui| {
             egui::Grid::new("agents_table")
                 .striped(true)
-                .num_columns(13)
+                .num_columns(14)
                 .show(ui, |ui| {
                     ui.strong("Выбор");
                     ui.strong("Статус");
                     ui.strong("Agent ID");
+                    ui.strong("Метка");
                     ui.strong("Имя ПК");
                     ui.strong("IP");
                     ui.strong("MAC");
@@ -329,6 +333,77 @@ impl FleetControlApp {
                         }
                         ui.label(status_label(agent));
                         ui.label(&agent.agent_id);
+                        // Метка: в режиме редактирования — поле ввода, иначе кликабельный текст.
+                        // Enter/потеря фокуса сохраняет, Esc отменяет.
+                        let editing_this = self
+                            .alias_editing
+                            .as_ref()
+                            .map(|(id, _)| id == &agent.agent_id)
+                            .unwrap_or(false);
+                        if editing_this {
+                            let mut save = false;
+                            let mut cancel = false;
+                            if let Some((_, text)) = self.alias_editing.as_mut() {
+                                let response = ui.add(
+                                    egui::TextEdit::singleline(text)
+                                        .desired_width(110.0)
+                                        .hint_text("Например: ПК-7"),
+                                );
+                                if response.lost_focus() {
+                                    if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+                                        cancel = true;
+                                    } else {
+                                        save = true;
+                                    }
+                                }
+                                if response.changed() {
+                                    // живой ввод, сохранение только по завершении
+                                }
+                                response.request_focus();
+                            }
+                            if cancel {
+                                self.alias_editing = None;
+                            } else if save {
+                                if let Some((id, text)) = self.alias_editing.take() {
+                                    match crate::net::set_display_name(
+                                        &self.network,
+                                        &id,
+                                        text.trim(),
+                                    ) {
+                                        Ok(()) => {
+                                            self.status_message = if text.trim().is_empty() {
+                                                format!("Метка {id} сброшена")
+                                            } else {
+                                                format!("{} подписан как «{}»", id, text.trim())
+                                            }
+                                        }
+                                        Err(error) => {
+                                            self.status_message =
+                                                format!("Не удалось сохранить метку: {error}")
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            let caption = if agent.display_name.is_empty() {
+                                RichText::new("✎ подписать").weak().small()
+                            } else {
+                                RichText::new(format!("✎ {}", agent.display_name))
+                                    .color(Color32::from_rgb(140, 200, 255))
+                            };
+                            if ui
+                                .add(egui::Label::new(caption).sense(egui::Sense::click()))
+                                .on_hover_text(
+                                    "Пользовательская метка ПК (видна только на сервере). Клик — редактировать",
+                                )
+                                .clicked()
+                            {
+                                self.alias_editing = Some((
+                                    agent.agent_id.clone(),
+                                    agent.display_name.clone(),
+                                ));
+                            }
+                        }
                         ui.label(&agent.hostname);
                         ui.label(&agent.ip);
                         ui.label(agent.mac_address.as_deref().unwrap_or("—"));
@@ -934,7 +1009,7 @@ impl FleetControlApp {
                     if ui
                         .checkbox(
                             &mut checked,
-                            format!("{} ({})", agent.agent_id, agent.hostname),
+                            format!("{} ({})", agent.display_label(), agent.hostname),
                         )
                         .changed()
                     {
@@ -1002,7 +1077,10 @@ impl FleetControlApp {
                     });
                 }
             }
-            ui.checkbox(&mut self.console_broadcast, "Команда всем активным");
+            ui.checkbox(
+                &mut self.console_broadcast,
+                "Ввод — во все активные консоли",
+            );
         });
 
         let mut sessions = self
@@ -1045,9 +1123,14 @@ impl FleetControlApp {
                                 ("\u{25cb}", Color32::GRAY)
                             };
                             ui.label(RichText::new(mark).color(color));
+                            let label = agents
+                                .iter()
+                                .find(|agent| agent.agent_id == session.agent_id)
+                                .map(|agent| agent.display_label())
+                                .unwrap_or(session.agent_id.as_str());
                             let text = format!(
                                 "{} \u{00b7} {} \u{00b7} {}",
-                                session.agent_id,
+                                label,
                                 session.shell,
                                 format_local_time(session.opened_at, "%H:%M:%S")
                             );
@@ -1082,27 +1165,75 @@ impl FleetControlApp {
                 });
         }
 
-        let output = self.active_console_session.as_ref().and_then(|session_id| {
-            self.shared.read().ok().and_then(|state| {
-                state
-                    .console_sessions
-                    .get(session_id)
-                    .map(|session| session.output.clone())
-            })
-        });
-        let mut output_text = output.unwrap_or_else(|| "Консоль не подключена.".into());
-        ScrollArea::vertical()
-            .max_height(430.0)
-            .stick_to_bottom(true)
-            .show(ui, |ui| {
-                ui.add(
-                    TextEdit::multiline(&mut output_text)
-                        .font(egui::TextStyle::Monospace)
-                        .desired_width(f32::INFINITY)
-                        .desired_rows(22)
-                        .interactive(false),
+        // В режиме трансляции на несколько ПК показываем вывод ВСЕХ активных
+        // консолей одновременно: иначе команда уходит на все машины, а результат
+        // виден только у одной — и кажется, что выполнилась она одна.
+        let active_sessions: Vec<_> = sessions
+            .iter()
+            .filter(|session| session.active)
+            .cloned()
+            .collect();
+        let broadcast_multi = self.console_broadcast && active_sessions.len() > 1;
+        if broadcast_multi {
+            ui.label(
+                RichText::new(format!(
+                    "Трансляция: команда уйдёт на {} ПК. Вывод каждой консоли — ниже:",
+                    active_sessions.len()
+                ))
+                .color(Color32::YELLOW)
+                .small(),
+            );
+            for session in &active_sessions {
+                let (label, hostname) = agents
+                    .iter()
+                    .find(|agent| agent.agent_id == session.agent_id)
+                    .map(|agent| (agent.display_label(), agent.hostname.as_str()))
+                    .unwrap_or((session.agent_id.as_str(), ""));
+                ui.label(
+                    RichText::new(format!("▼ {} · {} · {}", label, hostname, session.shell))
+                        .strong(),
                 );
+                let mut text = if session.output.is_empty() {
+                    "(пока нет вывода)".to_string()
+                } else {
+                    session.output.clone()
+                };
+                ScrollArea::vertical()
+                    .id_salt(&session.session_id)
+                    .max_height(150.0)
+                    .stick_to_bottom(true)
+                    .show(ui, |ui| {
+                        ui.add(
+                            TextEdit::multiline(&mut text)
+                                .font(egui::TextStyle::Monospace)
+                                .desired_width(f32::INFINITY)
+                                .interactive(false),
+                        );
+                    });
+            }
+        } else {
+            let output = self.active_console_session.as_ref().and_then(|session_id| {
+                self.shared.read().ok().and_then(|state| {
+                    state
+                        .console_sessions
+                        .get(session_id)
+                        .map(|session| session.output.clone())
+                })
             });
+            let mut output_text = output.unwrap_or_else(|| "Консоль не подключена.".into());
+            ScrollArea::vertical()
+                .max_height(430.0)
+                .stick_to_bottom(true)
+                .show(ui, |ui| {
+                    ui.add(
+                        TextEdit::multiline(&mut output_text)
+                            .font(egui::TextStyle::Monospace)
+                            .desired_width(f32::INFINITY)
+                            .desired_rows(22)
+                            .interactive(false),
+                    );
+                });
+        }
         ui.horizontal(|ui| {
             let response = ui.add(
                 TextEdit::singleline(&mut self.console_input)

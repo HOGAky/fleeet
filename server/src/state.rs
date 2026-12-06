@@ -34,6 +34,19 @@ pub struct AgentUi {
     pub active_task: Option<String>,
     pub last_result: Option<String>,
     pub waking_since: Option<DateTime<Utc>>,
+    /// Пользовательская метка ПК из реестра (пустая = показывать agent_id).
+    pub display_name: String,
+}
+
+impl AgentUi {
+    /// Метка для списков: пользовательская, если задана, иначе agent_id.
+    pub fn display_label(&self) -> &str {
+        if self.display_name.is_empty() {
+            &self.agent_id
+        } else {
+            &self.display_name
+        }
+    }
 }
 
 #[derive(Debug, Clone)]

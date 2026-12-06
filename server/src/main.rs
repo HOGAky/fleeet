@@ -112,6 +112,7 @@ fn main() -> Result<()> {
                     active_task: None,
                     last_result: None,
                     waking_since: None,
+                    display_name: record.display_name,
                 },
             );
         }
