@@ -22,7 +22,13 @@ foreach ($pair in @(@($Token, "Token"), @($InstallKey, "InstallKey"))) {
 }
 
 if ([string]::IsNullOrWhiteSpace($InstallKey)) {
-    $InstallKey = "fkc_install_" + (-join ((1..64) | ForEach-Object { '{0:x}' -f (Get-Random -Maximum 16) }))
+    # Cryptographic RNG instead of Get-Random: install key is a fleet-wide secret,
+    # a predictable PRNG is not acceptable here.
+    $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+    $bytes = New-Object byte[] 32
+    $rng.GetBytes($bytes)
+    $rng.Dispose()
+    $InstallKey = "fkc_install_" + (($bytes | ForEach-Object { '{0:x2}' -f $_ }) -join '')
 }
 
 $installDir = "C:\Program Files\FleetControl"

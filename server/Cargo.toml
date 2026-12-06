@@ -32,3 +32,6 @@ rcgen = { version = "0.13", features = ["pem"] }
 rustls-pemfile = "2"
 dns-lookup = "2"
 encoding_rs = "0.8"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_NetworkManagement_WNet"] }

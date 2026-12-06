@@ -68,6 +68,7 @@ pub fn deploy_agents(state: SharedDeploy, params: DeployParams, agent_binary: Ve
             .collect();
     }
     std::thread::spawn(move || {
+        let mut params = params;
         for ip in &params.hosts {
             let result = deploy_one(*ip, &params, &agent_binary, &state);
             match result {
@@ -75,6 +76,14 @@ pub fn deploy_agents(state: SharedDeploy, params: DeployParams, agent_binary: Ve
                 Err(msg) => set_status(&state, *ip, DeployStatus::Failed(msg)),
             }
         }
+        // Затираем пароль в памяти сразу после завершения, а не ждём drop —
+        // секрет не должен лежать в heap дольше необходимого.
+        unsafe {
+            let bytes = params.password.as_bytes_mut();
+            bytes.fill(0);
+        }
+        params.password.clear();
+        params.install_key.clear();
         if let Ok(mut guard) = state.lock() {
             guard.in_progress = false;
         }
@@ -91,20 +100,11 @@ fn deploy_one(
 
     step("подключение к административному ресурсу");
     let share = format!(r"\\{ip}\C$");
-    // net use с паролем в командной строке: в LAN-админке приемлемо, но не логируем его.
-    let net_use = run_hidden(
-        "net",
-        &[
-            "use".into(),
-            share.clone(),
-            params.password.clone(),
-            format!("/user:{}", params.username),
-        ],
-    );
-    if !net_use.status.success() {
+    // Подключение SMB-ресурса через WNetAddConnection2W: пароль НЕ попадает
+    // в командную строку процесса (а та видна другим процессам и мониторам).
+    if let Err(error) = wnet_connect(&share, &params.username, &params.password) {
         return Err(format!(
-            "net use не удался: неверные учётные данные или нет доступа к C$ ({})",
-            tail(&net_use.stderr)
+            "подключение к C$ не удалось: неверные учётные данные или нет доступа ({error})"
         ));
     }
     // Гарантированно освобождаем SMB-сессию в конце, даже при ошибках ниже.
@@ -209,14 +209,69 @@ fn scopeguard_net_use(share: String) -> impl Drop {
     struct Guard(String);
     impl Drop for Guard {
         fn drop(&mut self) {
-            let _ = run_hidden(
-                "net",
-                &["use".into(), self.0.clone(), "/delete".into(), "/y".into()],
-            );
+            wnet_disconnect(&self.0);
         }
     }
     Guard(share)
 }
+
+fn to_wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Открывает SMB-сессию к административному ресурсу без передачи пароля
+/// в командной строке. Соединение непостоянное (не записывается в профиль).
+#[cfg(windows)]
+fn wnet_connect(share: &str, username: &str, password: &str) -> Result<(), String> {
+    use windows_sys::Win32::NetworkManagement::WNet::{
+        WNetAddConnection2W, NETRESOURCEW, RESOURCETYPE_DISK,
+    };
+    let share_wide = to_wide(share);
+    let user_wide = to_wide(username);
+    // Пустой пароль передаём как null — иначе API иногда отвергает пустую строку.
+    let password_wide = to_wide(password);
+    let password_ptr = if password.is_empty() {
+        std::ptr::null()
+    } else {
+        password_wide.as_ptr()
+    };
+    let resource = NETRESOURCEW {
+        dwScope: 0,
+        dwType: RESOURCETYPE_DISK,
+        dwDisplayType: 0,
+        dwUsage: 0,
+        lpLocalName: std::ptr::null_mut(),
+        lpRemoteName: share_wide.as_ptr() as *mut u16,
+        lpComment: std::ptr::null_mut(),
+        lpProvider: std::ptr::null_mut(),
+    };
+    // dwflags = 0: соединение живёт до явного WNetCancelConnection2W/завершения
+    // процесса сервера и не сохраняется в профиле пользователя.
+    let rc = unsafe { WNetAddConnection2W(&resource, password_ptr, user_wide.as_ptr(), 0) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(format!("Win32 error {rc}"))
+    }
+}
+
+#[cfg(not(windows))]
+fn wnet_connect(_share: &str, _username: &str, _password: &str) -> Result<(), String> {
+    Err("unsupported platform".into())
+}
+
+#[cfg(windows)]
+fn wnet_disconnect(share: &str) {
+    use windows_sys::Win32::NetworkManagement::WNet::WNetCancelConnection2W;
+    let share_wide = to_wide(share);
+    // fforce = 1: закрыть даже при открытых файлах — семантика `net use /delete /y`.
+    unsafe {
+        WNetCancelConnection2W(share_wide.as_ptr(), 0, 1);
+    }
+}
+
+#[cfg(not(windows))]
+fn wnet_disconnect(_share: &str) {}
 
 struct CmdOutput {
     status: std::process::ExitStatus,

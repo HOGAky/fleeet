@@ -56,9 +56,9 @@ fn main() -> Result<()> {
             setup_messages = report.messages;
         }
     }
-    cleanup_stale_preset_files();
     let config_path = args.config.unwrap_or_else(default_config_path);
     let config = Arc::new(load_or_create(&config_path)?);
+    cleanup_stale_preset_files(&config.files.storage_dir);
     let _log_guard = init_logging(&config);
     // rustls 0.23: явно устанавливаем криптопровайдер aws-lc-rs как процессный по умолчанию.
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
@@ -122,6 +122,13 @@ fn main() -> Result<()> {
         .parent()
         .map(|parent| parent.to_path_buf())
         .unwrap_or_else(|| PathBuf::from("."));
+    // ACL всего data dir, а не только server.toml: журнал, реестр, консольные логи
+    // и резервные копии тоже содержат чувствительные данные. В dev-режиме (data dir —
+    // обычный каталог вроде testdata) это безопасный no-op по смыслу, но применяем
+    // только к реальному ProgramData, чтобы не ломать права рабочего каталога разработчика.
+    if data_dir.starts_with(crate::setup::DATA_DIR) {
+        crate::tls::restrict_dir_acl(&data_dir);
+    }
     let server_tls = crate::tls::load_or_generate(
         &data_dir.join("server-cert.pem"),
         &data_dir.join("server-key.pem"),
@@ -133,6 +140,7 @@ fn main() -> Result<()> {
     );
     println!("Server certificate SHA-256 pin: {}", server_tls.cert_pin);
     let tls_acceptor = tokio_rustls::TlsAcceptor::from(server_tls.config.clone());
+    let cert_pem_bytes = std::fs::read(&server_tls.cert_pem_path).unwrap_or_default();
     let network = NetworkState::new(
         config.clone(),
         ui.clone(),
@@ -140,32 +148,13 @@ fn main() -> Result<()> {
         registry,
         tls_acceptor,
         server_tls.cert_pin.clone(),
+        cert_pem_bytes.clone(),
     );
 
-    // HTTP-раздача установщика агента по LAN: на целевом ПК достаточно открыть
-    // браузером http://<server>:<port+1>, скачать файлы и запустить install.bat —
-    // ни флешки, ни сетевых логинов не нужно.
-    let installer_port = config.server.port.saturating_add(1);
-    if let Some(ip) = crate::discovery::primary_ipv4() {
-        let cert_pem = std::fs::read(data_dir.join("server-cert.pem")).unwrap_or_default();
-        if !cert_pem.is_empty() && crate::setup::agent_binary_bytes().is_some() {
-            let share = crate::installer::InstallerShare {
-                server_address: format!("{}:{}", ip, config.server.port),
-                install_key: network.install_key.clone(),
-                cert_pem: Arc::new(cert_pem),
-            };
-            crate::setup::ensure_firewall_rule("FleetControl Installer", installer_port);
-            match crate::http::spawn_installer_http(installer_port, share) {
-                Ok(port) => {
-                    tracing::info!(port, "installer download page available");
-                    println!("Installer download page: http://{}:{}", ip, port);
-                }
-                Err(error) => {
-                    tracing::warn!(%error, port = installer_port, "installer http server failed to start");
-                }
-            }
-        }
-    }
+    // HTTP-раздача установщика по умолчанию ВЫКЛЮЧЕНА: открытый на весь LAN
+    // канал без TLS, раздающий install key, — главный вектор атаки. Администратор
+    // включает её вручную на вкладке развёртывания на 15 минут; URL содержит
+    // одноразовый токен (см. ui.rs / http.rs).
 
     {
         let network_task = network.clone();
@@ -408,8 +397,15 @@ fn cleanup_old_logs(directory: &std::path::Path, file_name: &str) {
 /// Удаляет временные файлы пресетов (fc-preset-*.bat) старше часа из temp.
 /// Удалять их сразу после постановки передачи нельзя: файлы читаются лениво
 /// по ходу рассылки, была бы гонка. Поэтому чистим при старте сервера.
-fn cleanup_stale_preset_files() {
-    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+fn cleanup_stale_preset_files(storage_dir: &str) {
+    // Чистим и новый стейджинг-каталог, и legacy temp (файлы от старых версий).
+    let staging = std::path::Path::new(storage_dir).join("staging");
+    cleanup_fc_preset_in(&staging);
+    cleanup_fc_preset_in(&std::env::temp_dir());
+}
+
+fn cleanup_fc_preset_in(dir: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     let now = std::time::SystemTime::now();

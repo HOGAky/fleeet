@@ -64,6 +64,10 @@ impl Registry {
 -- Версия схемы для будущих миграций: при изменении структуры
             -- инкрементируем и выполняем ALTER-миграцию по user_version.
             PRAGMA user_version = 1;
+            CREATE TABLE IF NOT EXISTS pending_rotations (
+                agent_id TEXT PRIMARY KEY,
+                new_hash TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS agents (
                 agent_id TEXT PRIMARY KEY,
                 token_hash TEXT,
@@ -180,12 +184,17 @@ impl Registry {
             .connection
             .lock()
             .map_err(|_| anyhow::anyhow!("registry lock poisoned"))?;
-        connection
+        let affected = connection
             .execute(
                 "UPDATE agents SET status=?2 WHERE agent_id=?1",
                 params![agent_id, status.as_str()],
             )
             .context("update agent status")?;
+        // UPDATE по несуществующему agent_id — неуспех: UI не должен показывать
+        // "операция выполнена", если persistent state на самом деле не изменился.
+        if affected == 0 {
+            anyhow::bail!("agent {agent_id} not found in registry");
+        }
         Ok(())
     }
 
@@ -194,13 +203,54 @@ impl Registry {
             .connection
             .lock()
             .map_err(|_| anyhow::anyhow!("registry lock poisoned"))?;
-        connection
+        let affected = connection
             .execute(
                 "UPDATE agents SET token_hash=?2 WHERE agent_id=?1",
                 params![agent_id, token_hash],
             )
             .context("update agent token hash")?;
+        if affected == 0 {
+            anyhow::bail!("agent {agent_id} not found in registry");
+        }
         Ok(())
+    }
+
+    /// Pending-ротации хранятся в SQLite, а не в памяти: перезапуск сервера
+    /// в середине ротации не должен забывать новый хеш — иначе агент, успевший
+    /// сохранить новый токен, был бы необратимо потерян.
+    pub fn set_pending_rotation(&self, agent_id: &str, new_hash: &str) -> Result<()> {
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|_| anyhow::anyhow!("registry lock poisoned"))?;
+        connection
+            .execute(
+                "INSERT INTO pending_rotations(agent_id, new_hash) VALUES (?1, ?2)
+                 ON CONFLICT(agent_id) DO UPDATE SET new_hash=excluded.new_hash",
+                params![agent_id, new_hash],
+            )
+            .context("persist pending rotation")?;
+        Ok(())
+    }
+
+    pub fn pending_rotation(&self, agent_id: &str) -> Option<String> {
+        let connection = self.connection.lock().ok()?;
+        connection
+            .query_row(
+                "SELECT new_hash FROM pending_rotations WHERE agent_id=?1",
+                params![agent_id],
+                |row| row.get(0),
+            )
+            .ok()
+    }
+
+    pub fn clear_pending_rotation(&self, agent_id: &str) {
+        if let Ok(connection) = self.connection.lock() {
+            let _ = connection.execute(
+                "DELETE FROM pending_rotations WHERE agent_id=?1",
+                params![agent_id],
+            );
+        }
     }
 
     pub fn remove(&self, agent_id: &str) -> Result<()> {
@@ -208,9 +258,16 @@ impl Registry {
             .connection
             .lock()
             .map_err(|_| anyhow::anyhow!("registry lock poisoned"))?;
-        connection
+        let _ = connection.execute(
+            "DELETE FROM pending_rotations WHERE agent_id=?1",
+            params![agent_id],
+        );
+        let affected = connection
             .execute("DELETE FROM agents WHERE agent_id=?1", params![agent_id])
             .context("remove agent from registry")?;
+        if affected == 0 {
+            anyhow::bail!("agent {agent_id} not found in registry");
+        }
         Ok(())
     }
 }

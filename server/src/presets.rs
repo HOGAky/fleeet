@@ -81,9 +81,9 @@ Get-ItemProperty $paths -ErrorAction SilentlyContinue |
             id: "maint-cleanup",
             category: "Обслуживание",
             name: "Очистка временных файлов",
-            description: "Чистит C:\\Windows\\Temp, %TEMP% всех пользователей и корзину. Безопасно для системы; незавершённые закачки в temp могут прерваться.",
+            description: "Чистит C:\\Windows\\Temp, %TEMP% ВСЕХ пользователей и ПОЛНОСТЬЮ очищает корзину. Удалённое из корзины восстановить нельзя; незавершённые закачки в temp прервутся.",
             shell: Shell::PowerShell,
-            dangerous: false,
+            dangerous: true,
             script: r#"$before = (Get-PSDrive C).Free
 Remove-Item "$env:WINDIR\Temp\*" -Recurse -Force -ErrorAction SilentlyContinue
 Get-ChildItem 'C:\Users\*\AppData\Local\Temp\*' -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
@@ -119,7 +119,7 @@ Write-Output ("Free GB now: " + [math]::Round($after/1GB, 1))"#,
             shell: Shell::PowerShell,
             dangerous: false,
             script: r#"Write-Output '--- rescanning disks ---'
-'re-scan' | Out-Null
+'rescan','exit' | diskpart | Out-Null
 Get-Disk | Where-Object { $_.OperationalStatus -contains 'Offline' } | ForEach-Object {
     Write-Output ("Bringing disk " + $_.Number + " online...")
     Set-Disk -Number $_.Number -IsOffline $false -ErrorAction SilentlyContinue

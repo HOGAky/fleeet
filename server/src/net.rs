@@ -34,10 +34,14 @@ pub struct NetworkState {
     pub tls_acceptor: tokio_rustls::TlsAcceptor,
     /// SHA-256 сертификата сервера в hex — показывается администратору для pinning.
     pub server_cert_pin: String,
+    /// PEM сертификата сервера — ЕДИНСТВЕННЫЙ источник для экспорта/установки.
+    /// Читается один раз при старте из канонического data_dir; путь не вычисляется
+    /// заново в разных местах (баг рассинхронизации сертификатов).
+    pub cert_pem: Arc<Vec<u8>>,
     registration_attempts: Arc<DashMap<String, (u32, std::time::Instant)>>,
-    /// agent_id -> хеш нового токена, ожидающего подтверждения (TokenRotateAck) от агента.
-    /// Пока ротация в pending, сервер принимает и старый, и новый токен.
-    pending_rotations: Arc<DashMap<String, String>>,
+    // Pending-ротации (agent_id -> хеш нового токена) хранятся в SQLite через
+    // Registry: перезапуск сервера в середине ротации не теряет состояние.
+    // Пока ротация в pending, сервер принимает и старый, и новый токен.
 }
 
 #[derive(Clone)]
@@ -55,6 +59,7 @@ impl NetworkState {
         registry: Registry,
         tls_acceptor: tokio_rustls::TlsAcceptor,
         server_cert_pin: String,
+        cert_pem: Vec<u8>,
     ) -> Self {
         let transfer_permits = Arc::new(Semaphore::new(config.server.max_concurrent_transfers));
         let install_key = Arc::new(std::sync::RwLock::new(config.security.install_key.clone()));
@@ -65,6 +70,7 @@ impl NetworkState {
             registry,
             tls_acceptor,
             server_cert_pin,
+            cert_pem: Arc::new(cert_pem),
             agents: Arc::new(DashMap::new()),
             console_sessions: Arc::new(DashMap::new()),
             cancelled_transfers: Arc::new(DashMap::new()),
@@ -72,12 +78,21 @@ impl NetworkState {
             transfer_permits,
             install_key,
             registration_attempts: Arc::new(DashMap::new()),
-            pending_rotations: Arc::new(DashMap::new()),
         }
     }
 
     pub fn is_online(&self, agent_id: &str) -> bool {
         self.agents.contains_key(agent_id)
+    }
+
+    /// Возвращает (connection_id, sender) ТЕКУЩЕГО подключения агента.
+    /// Передачи файлов захватывают sender один раз в начале: тем самым они
+    /// привязываются к конкретному epoch подключения, и после переподключения
+    /// агента chunks не уходят в новое соединение, где нет transfer state.
+    pub fn connection_sender(&self, agent_id: &str) -> Option<(String, mpsc::Sender<String>)> {
+        self.agents
+            .get(agent_id)
+            .map(|entry| (entry.connection_id.clone(), entry.sender.clone()))
     }
 
     pub async fn send_message(&self, agent_id: &str, message: &Message) -> Result<()> {
@@ -142,6 +157,14 @@ impl NetworkState {
         stderr: String,
         error: Option<String>,
     ) {
+        // Серверная квота вывода ПЕРЕД записью в SQLite: агентское ограничение
+        // max_output_bytes — лишь вежливость легитимного агента; скомпрометированный
+        // агент может слать мегабайты в каждом результате и заполнить диск журнала.
+        let cap = self.config.execution.max_output_bytes;
+        let mut stdout = stdout;
+        let mut stderr = stderr;
+        truncate_for_journal(&mut stdout, cap);
+        truncate_for_journal(&mut stderr, cap);
         if let Err(error) = self.journal.update_status(
             task_id,
             status,
@@ -190,10 +213,40 @@ pub async fn run_server(state: NetworkState) -> Result<()> {
         ui.server_error = None;
     }
 
+    // Защита от resource exhaustion через массовые неаутентифицированные подключения:
+    // 1) глобальный лимит параллельных pre-auth соединений (handshake+registration),
+    // 2) лимит одновременных соединений с одного IP.
+    // Легитимный агент держит одно постоянное соединение (при переподключении —
+    // кратковременно два), поэтому лимиты щедрые для класса, но стопят сканеры.
+    const MAX_UNAUTHENTICATED: usize = 64;
+    const MAX_PER_IP: usize = 4;
+    let unauthenticated = Arc::new(Semaphore::new(MAX_UNAUTHENTICATED));
+    let per_ip: Arc<DashMap<std::net::IpAddr, usize>> = Arc::new(DashMap::new());
+
     loop {
         let (stream, peer) = listener.accept().await.context("accept connection")?;
+        // Превышение лимитов — не ошибка сервера: просто сразу закрываем сокет.
+        let Ok(permit) = unauthenticated.clone().try_acquire_owned() else {
+            tracing::debug!(%peer, "dropping connection: unauthenticated connection limit");
+            continue;
+        };
+        {
+            let mut count = per_ip.entry(peer.ip()).or_insert(0);
+            if *count >= MAX_PER_IP {
+                tracing::debug!(%peer, "dropping connection: per-ip connection limit");
+                continue;
+            }
+            *count += 1;
+        }
+        let ip_guard = IpConnectionGuard {
+            map: per_ip.clone(),
+            ip: peer.ip(),
+        };
         let connection_state = state.clone();
         tokio::spawn(async move {
+            // guard живёт всё время соединения; permit — только фазу pre-auth,
+            // он освобождается при выходе из handle_connection до основного цикла.
+            let _ip_guard = ip_guard;
             stream.set_nodelay(true).ok();
             // TLS-рукопожатие до любого протокольного трафика: токены и команды
             // больше не передаются открытым текстом, а агент проверяет сертификат сервера.
@@ -213,14 +266,40 @@ pub async fn run_server(state: NetworkState) -> Result<()> {
                     return;
                 }
             };
-            if let Err(error) = handle_connection(connection_state, tls_stream, peer).await {
+            if let Err(error) = handle_connection(connection_state, tls_stream, peer, permit).await
+            {
                 tracing::debug!(%peer, %error, "agent connection ended");
             }
         });
     }
 }
 
-async fn handle_connection<S>(state: NetworkState, stream: S, peer: SocketAddr) -> Result<()>
+/// RAII-разрядник per-IP счётчика подключений: при любом выходе из задачи
+/// (ошибка, паника, завершение) счётчик уменьшается, иначе карта деградировала бы
+/// в перманентную блокировку после первых же обрывов.
+struct IpConnectionGuard {
+    map: Arc<DashMap<std::net::IpAddr, usize>>,
+    ip: std::net::IpAddr,
+}
+
+impl Drop for IpConnectionGuard {
+    fn drop(&mut self) {
+        if let Some(mut count) = self.map.get_mut(&self.ip) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                drop(count);
+                self.map.remove(&self.ip);
+            }
+        }
+    }
+}
+
+async fn handle_connection<S>(
+    state: NetworkState,
+    stream: S,
+    peer: SocketAddr,
+    unauthenticated_permit: tokio::sync::OwnedSemaphorePermit,
+) -> Result<()>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
@@ -277,10 +356,19 @@ where
         && agent_id
             .chars()
             .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-'));
+    let valid_ip = ip.is_empty() || ip.parse::<std::net::IpAddr>().is_ok();
+    let valid_mac = mac_address.as_deref().is_none_or(|mac| {
+        mac.len() <= 17
+            && mac
+                .chars()
+                .all(|ch| ch.is_ascii_hexdigit() || matches!(ch, ':' | '-'))
+    });
     if !valid_agent_id
         || !valid_text(&hostname, 128)
         || !valid_text(&agent_version, 64)
         || !valid_text(&os, 128)
+        || !valid_ip
+        || !valid_mac
     {
         send_encoded(&tx, &register_error("invalid registration metadata")).await;
         record_failed_registration(&state, &peer.ip().to_string());
@@ -293,11 +381,19 @@ where
         anyhow::bail!("registration rate limit exceeded");
     }
 
-    let effective_ip = if ip.is_empty() {
-        peer.ip().to_string()
-    } else {
-        ip.clone()
-    };
+    // Адрес подключения (peer) — единственный авторитетный источник IP: поле `ip`
+    // в сообщении агент может подделать, а на нём строится подтверждение Pending.
+    // Self-reported адрес оставляем только в логе для диагностики расхождений
+    // (например, если агент за NAT/с несколькими интерфейсами).
+    let effective_ip = peer.ip().to_string();
+    if !ip.is_empty() && ip != effective_ip {
+        tracing::info!(
+            %agent_id,
+            reported_ip = %ip,
+            peer_ip = %effective_ip,
+            "agent-reported ip differs from connection peer ip; using peer ip"
+        );
+    }
 
     let auth = authenticate(&state, &agent_id, token.as_deref(), install_key.as_deref());
 
@@ -468,6 +564,9 @@ where
         },
     )
     .await;
+    // Регистрация завершена — освобождаем pre-auth слот: лимит неаутентифицированных
+    // соединений не должен вычитаться живыми агентами.
+    drop(unauthenticated_permit);
     if let Err(error) = state.registry.touch(
         &agent_id,
         &hostname,
@@ -763,12 +862,39 @@ async fn handle_agent_message(state: &NetworkState, agent_id: &str, message: Mes
             }
         }
         Message::ConsoleOutput { session_id, data } => {
+            // Принимаем вывод только для пары (session_id, agent_id), которую сервер
+            // сам зарегистрировал: иначе скомпрометированный агент мог бы писать
+            // в чужие/придуманные сессии и вести неограниченные лог-файлы.
+            let owned = state
+                .console_sessions
+                .get(&session_id)
+                .is_some_and(|owner| *owner == agent_id);
+            if !owned {
+                tracing::warn!(
+                    %agent_id,
+                    %session_id,
+                    "dropping console output for unknown/foreign session (misbehaving agent?)"
+                );
+                return;
+            }
             append_console_log(state, &session_id, &data);
             if let Ok(mut ui) = state.ui.write() {
                 ui.append_console_output(&session_id, &data);
             }
         }
         Message::ConsoleClosed { session_id, reason } => {
+            let owned = state
+                .console_sessions
+                .get(&session_id)
+                .is_some_and(|owner| *owner == agent_id);
+            if !owned {
+                tracing::warn!(
+                    %agent_id,
+                    %session_id,
+                    "dropping console close for unknown/foreign session (misbehaving agent?)"
+                );
+                return;
+            }
             append_console_log(state, &session_id, &format!("\r\n[closed: {reason}]\r\n"));
             state.finish_operation(
                 agent_id,
@@ -799,7 +925,7 @@ async fn handle_agent_message(state: &NetworkState, agent_id: &str, message: Mes
         Message::TokenRotateAck { ok, error } => {
             if ok {
                 // Агент подтвердил запись нового токена — фиксируем ротацию в реестре.
-                if let Some((_, new_hash)) = state.pending_rotations.remove(agent_id) {
+                if let Some(new_hash) = state.registry.pending_rotation(agent_id) {
                     finalize_rotation(state, agent_id, &new_hash);
                     tracing::info!(%agent_id, "token rotation confirmed by agent");
                 } else {
@@ -807,7 +933,7 @@ async fn handle_agent_message(state: &NetworkState, agent_id: &str, message: Mes
                 }
             } else {
                 // Агент не смог сохранить токен: старый токен остаётся действующим.
-                state.pending_rotations.remove(agent_id);
+                state.registry.clear_pending_rotation(agent_id);
                 tracing::warn!(%agent_id, error = error.as_deref().unwrap_or("unknown"), "agent failed to persist rotated token");
                 state.record_operation(OperationEntry {
                     timestamp: Utc::now(),
@@ -979,7 +1105,88 @@ pub async fn cancel_file_transfer(
     Ok(())
 }
 
+/// Обрезает строку до cap байт по границе символов с пометкой об усечении.
+fn truncate_for_journal(text: &mut String, cap: usize) {
+    if text.len() <= cap {
+        return;
+    }
+    let mut end = cap.min(text.len());
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.truncate(end);
+    text.push_str("\n[output truncated by server quota]");
+}
+
+/// Базовая маскировка секретов в консольных логах: точное значение install key
+/// (сервер его знает) и простые паттерны `password=...`/`token=...`/`-p ...`.
+/// Полная маскировка невозможна — сервер не знает чужих паролей, — поэтому в UI
+/// есть предупреждение, что ввод и вывод логируются.
+fn redact_console_secrets(state: &NetworkState, text: &str) -> String {
+    let mut redacted = text.to_string();
+    if let Ok(key) = state.install_key.read() {
+        if key.len() >= 8 && redacted.contains(key.as_str()) {
+            redacted = redacted.replace(key.as_str(), "[REDACTED-INSTALL-KEY]");
+        }
+    }
+    // Паттерны вида password=secret / token=secret — заменяем значение до пробела.
+    // Сканируем побайтово по ИСХОДНОМУ тексту: индексы UTF-8 остаются валидными,
+    // а to_lowercase() целой строки мог бы изменить длину (например, ß -> ss)
+    // и сместить позиции замен.
+    let markers = ["password=", "passwd=", "pwd=", "token=", "pass="];
+    let bytes = redacted.as_bytes();
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let mut matched_end = None;
+        for marker in markers {
+            let marker_bytes = marker.as_bytes();
+            if i + marker_bytes.len() <= bytes.len() {
+                let window = &bytes[i..i + marker_bytes.len()];
+                let eq = window
+                    .iter()
+                    .zip(marker_bytes.iter())
+                    .all(|(a, b)| a.to_ascii_lowercase() == *b);
+                // Не в середине слова: перед маркером не должно быть буквы/цифры.
+                let boundary = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+                if eq && boundary {
+                    let value_start = i + marker_bytes.len();
+                    let mut value_end = value_start;
+                    while value_end < bytes.len()
+                        && !bytes[value_end].is_ascii_whitespace()
+                        && bytes[value_end] != b'"'
+                        && bytes[value_end] != b'\''
+                    {
+                        value_end += 1;
+                    }
+                    if value_end > value_start {
+                        spans.push((value_start, value_end));
+                    }
+                    matched_end = Some(value_end.max(i + 1));
+                    break;
+                }
+            }
+        }
+        i = matched_end.unwrap_or(i + 1);
+    }
+    if spans.is_empty() {
+        return redacted;
+    }
+    let mut result = String::with_capacity(redacted.len());
+    let mut pos = 0usize;
+    for (start, end) in spans {
+        if start >= pos {
+            result.push_str(&redacted[pos..start]);
+            result.push_str("[REDACTED]");
+            pos = end;
+        }
+    }
+    result.push_str(&redacted[pos..]);
+    result
+}
+
 fn append_console_log(state: &NetworkState, session_id: &str, data: &str) {
+    let data = &redact_console_secrets(state, data);
     let log_path = PathBuf::from(&state.config.logging.file);
     let directory = log_path
         .parent()
@@ -1000,6 +1207,14 @@ fn append_console_log(state: &NetworkState, session_id: &str, data: &str) {
         })
         .collect();
     let path = directory.join(format!("console-{safe_session}.log"));
+    // Квота на размер консольного лога сессии: иначе скомпрометированный агент,
+    // бесконечно шлющий вывод, заполнил бы диск сервера.
+    const MAX_CONSOLE_LOG_BYTES: u64 = 16 * 1024 * 1024;
+    if let Ok(meta) = std::fs::metadata(&path) {
+        if meta.len() >= MAX_CONSOLE_LOG_BYTES {
+            return;
+        }
+    }
     if let Ok(mut file) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -1078,10 +1293,8 @@ fn authenticate(
             // Если идёт ротация, принимаем также новый токен. Это делает ротацию
             // самовосстанавливающейся даже при потере ACK: агент, успевший сохранить
             // новый токен, сможет подключиться, и ротация зафиксируется здесь.
-            if let Some(pending) = state.pending_rotations.get(agent_id) {
-                if fleetcontrol_shared::constant_time_eq(&presented_hash, &pending) {
-                    let new_hash = pending.clone();
-                    drop(pending);
+            if let Some(new_hash) = state.registry.pending_rotation(agent_id) {
+                if fleetcontrol_shared::constant_time_eq(&presented_hash, &new_hash) {
                     finalize_rotation(state, agent_id, &new_hash);
                     return AuthOutcome::Active;
                 }
@@ -1321,7 +1534,7 @@ fn finalize_rotation(state: &NetworkState, agent_id: &str, new_hash: &str) {
         });
         return;
     }
-    state.pending_rotations.remove(agent_id);
+    state.registry.clear_pending_rotation(agent_id);
     state.record_operation(OperationEntry {
         timestamp: Utc::now(),
         operation_type: "rotate_token".into(),
@@ -1345,17 +1558,33 @@ pub async fn rotate_agent_token(state: &NetworkState, agent_id: &str) -> Result<
     let new_token = fleetcontrol_shared::generate_agent_token();
     let new_hash = fleetcontrol_shared::sha256_hex(&new_token);
     if state.is_online(agent_id) {
+        // Параллельные ротации одного агента запрещены: иначе первая пара
+        // старый/новый токен перетирается второй, и сценарии потери ACK
+        // становятся неразрешимыми.
+        if state.registry.pending_rotation(agent_id).is_some() {
+            anyhow::bail!(
+                "token rotation for {agent_id} already in progress; wait for agent confirmation"
+            );
+        }
+        // Сначала фиксируем pending-хеш в SQLite, потом отправляем токен:
+        // если отправка упадёт, pending просто снимаем. Обратный порядок давал бы
+        // окно, где агент уже пишет токен, а сервер ещё не знает его хеш.
         state
+            .registry
+            .set_pending_rotation(agent_id, &new_hash)
+            .context("persist pending rotation")?;
+        if let Err(error) = state
             .send_message(
                 agent_id,
                 &Message::TokenRotate {
                     new_token: new_token.clone(),
                 },
             )
-            .await?;
-        state
-            .pending_rotations
-            .insert(agent_id.to_string(), new_hash);
+            .await
+        {
+            state.registry.clear_pending_rotation(agent_id);
+            return Err(error);
+        }
         state.record_operation(OperationEntry {
             timestamp: Utc::now(),
             operation_type: "rotate_token".into(),
@@ -1370,11 +1599,24 @@ pub async fn rotate_agent_token(state: &NetworkState, agent_id: &str) -> Result<
             details: format!("Новый токен отправлен ПК {agent_id}; ожидание подтверждения агента"),
         });
     } else {
-        // Агент офлайн: новый токен доставить невозможно, поэтому старый инвалидируем —
-        // это явная операция отзыва, ПК должен пройти enrollment заново.
+        // Агент офлайн: новый токен доставить невозможно. Это операция ОТЗЫВА:
+        // хеш перезаписывается неизвестным агенту значением, и ПК переводится
+        // в Pending — тогда повторный enrollment по install key не будет отклонён
+        // как "agent already enrolled", а после него машина снова пройдёт ручное
+        // подтверждение администратором. Без перевода в Pending агент попадал бы
+        // в необратимую ловушку: старый токен невалиден, enrollment запрещён.
         if let Err(error) = state.registry.set_token_hash(agent_id, &new_hash) {
             tracing::error!(%error, %agent_id, "failed to persist offline token invalidation");
             anyhow::bail!("registry write failed: {error:#}");
+        }
+        if let Err(error) = state.registry.set_status(agent_id, AgentStatus::Pending) {
+            tracing::error!(%error, %agent_id, "failed to mark agent pending after offline rotation");
+        }
+        state.registry.clear_pending_rotation(agent_id);
+        if let Ok(mut ui) = state.ui.write() {
+            if let Some(agent) = ui.agents.get_mut(agent_id) {
+                agent.status = AgentStatus::Pending;
+            }
         }
         state.record_operation(OperationEntry {
             timestamp: Utc::now(),
@@ -1388,7 +1630,7 @@ pub async fn rotate_agent_token(state: &NetworkState, agent_id: &str) -> Result<
             stderr: String::new(),
             error: None,
             details: format!(
-                "Токен ПК {agent_id} инвалидирован (агент офлайн) — потребуется повторный enrollment"
+                "Токен ПК {agent_id} инвалидирован (агент офлайн); ПК переведён в ожидающие — потребуется повторный enrollment по install key и подтверждение"
             ),
         });
     }

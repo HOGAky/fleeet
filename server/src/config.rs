@@ -5,7 +5,6 @@ use std::{
     fs,
     path::{Path, PathBuf},
 };
-use uuid::Uuid;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServerConfig {
@@ -146,7 +145,10 @@ impl Default for ServerConfig {
             security: SecuritySection {
                 install_key: fleetcontrol_shared::generate_install_key(),
                 allow_auto_approve: false,
-                agent_token: generate_token(),
+                // Legacy общий токен по умолчанию ВЫКЛЮЧЕН (пустая строка).
+                // Это осознанный opt-in для старых установок, а не silently включённый
+                // fleet-wide секрет. Основной путь — per-agent токены через enrollment.
+                agent_token: String::new(),
                 agent_tokens: HashMap::new(),
                 max_registration_attempts_per_ip: default_max_registration_attempts(),
                 registration_window_sec: default_registration_window(),
@@ -182,10 +184,6 @@ impl Default for ServerConfig {
             wol: WolSection::default(),
         }
     }
-}
-
-pub fn generate_token() -> String {
-    format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
 }
 
 pub fn default_config_path() -> PathBuf {
@@ -244,10 +242,12 @@ fn validate_config(config: &ServerConfig) -> Result<()> {
         if config
             .wol
             .broadcast_address
-            .parse::<std::net::IpAddr>()
+            .parse::<std::net::Ipv4Addr>()
             .is_err()
         {
-            bail!("wol.broadcast_address must be a valid IP address");
+            // WoL работает только по IPv4 UDP broadcast — IPv6 должен отклоняться
+            // при конфигурации, а не падать в runtime.
+            bail!("wol.broadcast_address must be a valid IPv4 address");
         }
         if config.wol.port == 0 {
             bail!("wol.port must be positive");
@@ -281,5 +281,9 @@ pub fn update_install_key(path: &Path, new_key: &str) -> Result<()> {
     fs::write(&temp_path, &serialized).with_context(|| format!("write {}", temp_path.display()))?;
     fs::rename(&temp_path, path)
         .with_context(|| format!("replace {} with updated config", path.display()))?;
+    // Атомарная замена создаёт НОВЫЙ файл с ACL каталога, а не старого server.toml:
+    // restrictive ACL надо применить заново, иначе install key становится читаемым
+    // локальным пользователям после первой же ротации.
+    crate::tls::restrict_file_acl(path);
     Ok(())
 }

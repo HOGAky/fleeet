@@ -138,7 +138,6 @@ pub fn auto_install() -> SetupReport {
             .messages
             .push("Не удалось открыть порт 9000 — откройте вручную".into());
     }
-    ensure_firewall_rule("FleetControl Installer", 9001);
 
     // Автозапуск GUI сервера при входе администратора.
     let task = hidden_command("schtasks")
@@ -163,6 +162,19 @@ pub fn auto_install() -> SetupReport {
 
     report.installed_fresh = true;
     report
+}
+
+/// Удаляет правило брандмауэра — вызывается при выключении временной HTTP-раздачи.
+pub fn remove_firewall_rule(rule_name: &str) {
+    let _ = hidden_command("netsh")
+        .args([
+            "advfirewall",
+            "firewall",
+            "delete",
+            "rule",
+            &format!("name={rule_name}"),
+        ])
+        .output();
 }
 
 /// Идемпотентно создаёт правило брандмауэра для входящего TCP-порта.

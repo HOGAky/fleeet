@@ -93,6 +93,15 @@ pub struct FleetControlApp {
     deploy_username: String,
     deploy_password: String,
     deploy_selected: HashSet<std::net::Ipv4Addr>,
+    installer_share: Option<InstallerShareState>,
+}
+
+/// Состояние временной HTTP-раздачи установщика: выключена по умолчанию,
+/// включается вручную, сама выключается через 15 минут.
+struct InstallerShareState {
+    url: String,
+    shutdown: Arc<std::sync::atomic::AtomicBool>,
+    started: std::time::Instant,
 }
 
 impl FleetControlApp {
@@ -163,6 +172,7 @@ impl FleetControlApp {
             deploy_username: ".\\Administrator".into(),
             deploy_password: String::new(),
             deploy_selected: HashSet::new(),
+            installer_share: None,
         }
     }
 
@@ -625,7 +635,11 @@ impl FleetControlApp {
             return;
         }
         let script = crate::presets::wrap_script(preset);
-        let temp = std::env::temp_dir().join(format!("fc-preset-{}.bat", uuid::Uuid::new_v4()));
+        // Скрипты стейджим в подкаталоге files.storage_dir (ProgramData, ACL-защищён),
+        // а не в общем temp — там их мог подсмотреть/подменить любой локальный пользователь.
+        let staging = std::path::Path::new(&self.config.files.storage_dir).join("staging");
+        let _ = std::fs::create_dir_all(&staging);
+        let temp = staging.join(format!("fc-preset-{}.bat", uuid::Uuid::new_v4()));
         if let Err(error) = std::fs::write(&temp, script) {
             self.status_message = format!("Не удалось записать временный скрипт: {error}");
             return;
@@ -897,6 +911,11 @@ impl FleetControlApp {
 
         let agents = self.snapshot_agents();
         ui.heading("Удалённая консоль");
+        ui.label(
+            RichText::new("Внимание: ввод и вывод консоли записываются в логи на сервере (console-*.log). Не вводите пароли и секреты в открытом виде — вводимые команды логируются.")
+                .color(Color32::YELLOW)
+                .small(),
+        );
         ui.horizontal(|ui| {
             // Мультивыбор ПК: консоль открывается сразу на нескольких машинах.
             let selected_count = self.console_targets.len();
@@ -1356,16 +1375,58 @@ impl FleetControlApp {
         ui.separator();
         ui.heading("Установка вручную (флешка)");
         ui.label("Если сетевой вход не работает — выгрузите папку установщика, скопируйте на флешку и запустите install.bat на каждом ПК (правой кнопкой — «от имени администратора»). Пароли не нужны.");
-        if let Some(ip) = crate::discovery::primary_ipv4() {
-            let url = format!("http://{}:{}", ip, self.config.server.port + 1);
+        ui.separator();
+        ui.heading("Раздача по сети (временная)");
+        // Раздача выключена по умолчанию: открытый HTTP с install key на весь LAN —
+        // главный вектор атаки. Включается вручную на 15 минут, URL с одноразовым
+        // токеном знает только администратор.
+        if self.installer_share.is_some() {
+            let expired = self.installer_share.as_ref().is_some_and(|share| {
+                share.started.elapsed() > std::time::Duration::from_secs(15 * 60)
+            });
+            if expired {
+                self.installer_share = None;
+            }
+        }
+        let mut stop_share = false;
+        if let Some(share) = &self.installer_share {
+            let remaining = std::time::Duration::from_secs(15 * 60)
+                .saturating_sub(share.started.elapsed())
+                .as_secs();
             ui.horizontal(|ui| {
-                ui.label("Без флешки: на целевом ПК откройте в браузере");
-                ui.monospace(&url);
+                ui.label("На целевом ПК откройте в браузере:");
+                ui.monospace(&share.url);
                 if ui.button("Копировать").clicked() {
-                    ui.ctx().copy_text(url.clone());
+                    ui.ctx().copy_text(share.url.clone());
                 }
             });
-            ui.label("скачайте все четыре файла в одну папку и запустите install.bat от имени администратора.");
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "Раздача активна, авто-выключение через {}:{:02}. Ссылку видите только вы — не публикуйте её.",
+                        remaining / 60,
+                        remaining % 60
+                    ))
+                    .color(Color32::YELLOW),
+                );
+                if ui.button("Выключить сейчас").clicked() {
+                    stop_share = true;
+                }
+            });
+        }
+        if stop_share {
+            if let Some(share) = self.installer_share.take() {
+                share
+                    .shutdown
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            crate::setup::remove_firewall_rule("FleetControl Installer");
+        }
+        if self.installer_share.is_none() && !stop_share {
+            ui.label("Без флешки: временно открыть страницу установки для ПК класса. Автоматически выключится через 15 минут.");
+            if ui.button("Включить раздачу на 15 минут").clicked() {
+                self.start_installer_share();
+            }
         }
         if ui.button("Экспортировать установщик в папку...").clicked()
         {
@@ -1375,6 +1436,61 @@ impl FleetControlApp {
         if !crate::setup::has_embedded_agent() && crate::setup::agent_binary_bytes().is_none() {
             ui.separator();
             ui.label(RichText::new("Внимание: agent.exe не найден ни внутри сервера, ни рядом с ним. Положите fleetcontrol-agent.exe рядом с server.exe или пересоберите scripts\\build-release.ps1.").color(Color32::RED));
+        }
+    }
+
+    /// Включает временную HTTP-раздачу установщика: одноразовый токен в URL,
+    /// авто-выключение через 15 минут отдельным потоком-сторожем.
+    fn start_installer_share(&mut self) {
+        let Some(ip) = crate::discovery::primary_ipv4() else {
+            self.status_message = "Не удалось определить локальный IP сервера".into();
+            return;
+        };
+        if crate::setup::agent_binary_bytes().is_none() {
+            self.status_message = "agent.exe не найден: положите его рядом с server.exe".into();
+            return;
+        }
+        if self.network.cert_pem.is_empty() {
+            self.status_message = "Сертификат сервера ещё не создан".into();
+            return;
+        }
+        // Порт рядом с основным; крайний случай 65535 не может дать 65536.
+        let port = if self.config.server.port == u16::MAX {
+            self.config.server.port - 1
+        } else {
+            self.config.server.port + 1
+        };
+        let token = uuid::Uuid::new_v4().simple().to_string();
+        let share = crate::installer::InstallerShare {
+            server_address: format!("{}:{}", ip, self.config.server.port),
+            install_key: self.network.install_key.clone(),
+            cert_pem: self.network.cert_pem.clone(),
+        };
+        let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        match crate::http::spawn_installer_http(port, share, token.clone(), shutdown.clone()) {
+            Ok(bound_port) => {
+                crate::setup::ensure_firewall_rule("FleetControl Installer", bound_port);
+                // Сторож авто-выключения: независимо от того, на какой вкладке
+                // администратор, через 15 минут слушатель остановится.
+                let watchdog_flag = shutdown.clone();
+                std::thread::Builder::new()
+                    .name("installer-share-watchdog".into())
+                    .spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_secs(15 * 60));
+                        watchdog_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                    })
+                    .ok();
+                let url = format!("http://{}:{}/{}", ip, bound_port, token);
+                self.installer_share = Some(InstallerShareState {
+                    url,
+                    shutdown,
+                    started: std::time::Instant::now(),
+                });
+                self.status_message = "Раздача установщика включена на 15 минут".into();
+            }
+            Err(error) => {
+                self.status_message = format!("Не удалось запустить раздачу: {error}");
+            }
         }
     }
 
@@ -1408,16 +1524,8 @@ impl FleetControlApp {
             .read()
             .map(|key| key.clone())
             .unwrap_or_default();
-        let cert_pem = self
-            .config_path
-            .parent()
-            .map(|d| d.join("server-cert.pem"))
-            .and_then(|p| std::fs::read(&p).ok())
-            .or_else(|| {
-                std::fs::read(std::path::Path::new(crate::setup::DATA_DIR).join("server-cert.pem"))
-                    .ok()
-            })
-            .unwrap_or_default();
+        // Канонический сертификат — из NetworkState, а не угадыванием путей.
+        let cert_pem = self.network.cert_pem.as_ref().clone();
 
         let config_text = crate::deploy::render_agent_config_public(&server_address, &install_key);
         let files = crate::installer::InstallerFiles {
@@ -1471,16 +1579,8 @@ impl FleetControlApp {
             .map(|key| key.clone())
             .unwrap_or_default();
         // Сертификат сервера для строгого pinning с первого подключения.
-        let cert_pem = self
-            .config_path
-            .parent()
-            .map(|dir| dir.join("server-cert.pem"))
-            .and_then(|path| std::fs::read(&path).ok())
-            .or_else(|| {
-                std::fs::read(std::path::Path::new(crate::setup::DATA_DIR).join("server-cert.pem"))
-                    .ok()
-            })
-            .unwrap_or_default();
+        // Канонический источник — NetworkState, а не угадывание путей.
+        let cert_pem = self.network.cert_pem.as_ref().clone();
         let hosts: Vec<_> = self.deploy_selected.iter().copied().collect();
         let params = crate::deploy::DeployParams {
             hosts,
@@ -1491,7 +1591,14 @@ impl FleetControlApp {
             server_cert_pem: cert_pem,
         };
         crate::deploy::deploy_agents(self.deploy_state.clone(), params, agent_binary);
-        self.status_message = "Удалённая установка запущена".into();
+        // Пароль из поля ввода затираем сразу: в params ушла копия, держать вторую
+        // в памяти GUI всё время, пока открыто окно, незачем. Поле придётся ввести
+        // заново при следующем развёртывании — это осознанная цена безопасности.
+        unsafe {
+            self.deploy_password.as_bytes_mut().fill(0);
+        }
+        self.deploy_password.clear();
+        self.status_message = "Удалённая установка запущена (поле пароля очищено)".into();
     }
 
     fn settings_tab(&mut self, ui: &mut egui::Ui) {

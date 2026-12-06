@@ -101,7 +101,7 @@ fn main() -> Result<()> {
             }
         });
         let token_path = crate::config::token_file_path(&config_path);
-        run_agent(config, token_path, shutdown_rx).await
+        run_agent(config, token_path, config_path, shutdown_rx).await
     })
 }
 

@@ -68,8 +68,37 @@ pub fn install_service(current_exe: &Path) -> Result<()> {
         }
         println!("Bundle found: server config and certificate extracted");
     }
+    // Идемпотентность: если служба уже существует — остановить, дождаться выхода
+    // процесса и удалить ПЕРЕД копированием exe, иначе файл занят и sc create падает.
+    if service_exists() {
+        let _ = run_sc(&["stop", SERVICE_NAME]);
+        // Ждём до 10 секунд, пока процесс освободит исполняемый файл.
+        for _ in 0..20 {
+            if !service_is_running() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+        let _ = run_sc(&["delete", SERVICE_NAME]);
+        // SCM удаляет службу асинхронно, особенно если кто-то держит открытый handle.
+        for _ in 0..20 {
+            if !service_exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+    }
     let target = install_dir.join("agent.exe");
-    std::fs::copy(current_exe, &target)?;
+    // Если exe всё ещё занят — пробуем несколько раз с паузой.
+    let mut copy_result = std::fs::copy(current_exe, &target);
+    for _ in 0..10 {
+        if copy_result.is_ok() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        copy_result = std::fs::copy(current_exe, &target);
+    }
+    copy_result?;
     let config_path = PathBuf::from(PROGRAM_DATA_DIR).join("agent.toml");
     if !config_path.exists() {
         let config = crate::config::AgentConfig::default();
@@ -117,6 +146,25 @@ pub fn uninstall_service() -> Result<()> {
     run_sc(&["delete", SERVICE_NAME])?;
     println!("Служба {SERVICE_NAME} удалена. Файлы в ProgramData и Program Files не удаляются автоматически.");
     Ok(())
+}
+
+fn service_exists() -> bool {
+    hidden_command("sc.exe")
+        .args(["query", SERVICE_NAME])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+fn service_is_running() -> bool {
+    hidden_command("sc.exe")
+        .args(["query", SERVICE_NAME])
+        .output()
+        .map(|o| {
+            let text = crate::encoding::decode_console_output(&o.stdout);
+            text.contains("RUNNING")
+        })
+        .unwrap_or(false)
 }
 
 fn run_sc(args: &[&str]) -> Result<()> {
@@ -210,7 +258,12 @@ mod windows_service_impl {
                 .thread_name("fleetcontrol-agent")
                 .build()?;
             let token_path = crate::config::token_file_path(&config_path);
-            runtime.block_on(crate::net::run_agent(config, token_path, stop_rx))
+            runtime.block_on(crate::net::run_agent(
+                config,
+                token_path,
+                config_path,
+                stop_rx,
+            ))
         })();
 
         if let Err(error) = &result {

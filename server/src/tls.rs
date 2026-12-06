@@ -88,7 +88,7 @@ fn build_config(
 }
 
 /// Ограничивает ACL файла до SYSTEM и Administrators (best-effort, только Windows).
-fn restrict_file_acl(path: &Path) {
+pub(crate) fn restrict_file_acl(path: &Path) {
     if !cfg!(windows) || !path.exists() {
         return;
     }
@@ -114,6 +114,40 @@ fn restrict_file_acl(path: &Path) {
         }
         Err(error) => {
             tracing::warn!(%error, path = %path.display(), "failed to run icacls");
+        }
+    }
+}
+
+/// Рекурсивно ограничивает ACL каталога данных (ProgramData\FleetControl):
+/// журналы, реестр, консольные логи и backup-файлы могут содержать чувствительные
+/// данные, поэтому весь каталог закрывается для всех, кроме SYSTEM/Administrators.
+pub(crate) fn restrict_dir_acl(path: &Path) {
+    if !cfg!(windows) || !path.exists() {
+        return;
+    }
+    let result = crate::setup::hidden_command("icacls")
+        .arg(path)
+        .args([
+            "/inheritance:r",
+            "/grant:r",
+            "*S-1-5-18:F",
+            "*S-1-5-32-544:F",
+            "/t",
+        ])
+        .output();
+    match result {
+        Ok(output) if output.status.success() => {
+            tracing::info!(path = %path.display(), "data dir ACL restricted recursively");
+        }
+        Ok(output) => {
+            tracing::warn!(
+                path = %path.display(),
+                stderr = %String::from_utf8_lossy(&output.stderr),
+                "icacls on data dir failed"
+            );
+        }
+        Err(error) => {
+            tracing::warn!(%error, path = %path.display(), "failed to run icacls on data dir");
         }
     }
 }

@@ -1,7 +1,7 @@
 [agent]
 id = "pc-test"
 server = "127.0.0.1:19000"
-token = "integration-test-token-32-characters"
+token = ""
 reconnect_delay_sec = 1
 max_reconnect_delay_sec = 5
 

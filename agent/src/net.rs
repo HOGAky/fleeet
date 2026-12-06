@@ -42,6 +42,7 @@ struct TransferState {
 #[derive(Debug, Clone)]
 struct Credentials {
     token_path: PathBuf,
+    config_path: PathBuf,
 }
 
 impl Credentials {
@@ -77,6 +78,46 @@ impl Credentials {
         fs::remove_file(&self.token_path).ok();
     }
 
+    /// Удаляет install key из agent.toml после успешного enrollment: общий
+    /// fleet-wide секрет не должен оставаться на конечной машине — её компрометация
+    /// с правами администратора иначе раскрывает ключ для enrollment чужих машин.
+    /// Ключ в памяти процесса при этом не нужен: постоянный токен уже сохранён.
+    fn strip_install_key(&self) {
+        let Ok(text) = fs::read_to_string(&self.config_path) else {
+            return;
+        };
+        let mut out = String::with_capacity(text.len());
+        let mut stripped = false;
+        for line in text.lines() {
+            let trimmed = line.trim_start();
+            if !stripped
+                && trimmed.starts_with("install_key")
+                && trimmed.contains('=')
+                && !trimmed.contains("= \"\"")
+            {
+                out.push_str("install_key = \"\" # stripped after enrollment");
+                stripped = true;
+            } else {
+                out.push_str(line);
+            }
+            out.push('\n');
+        }
+        if !stripped {
+            return;
+        }
+        // Та же атомарная схема, что и для токена: temp + замена + ACL.
+        let temp_path = self.config_path.with_extension("toml.tmp");
+        if fs::write(&temp_path, &out).is_err() {
+            return;
+        }
+        if replace_file_atomic(&temp_path, &self.config_path).is_ok() {
+            restrict_file_acl(&self.config_path);
+            tracing::info!("install key stripped from agent config after enrollment");
+        } else {
+            fs::remove_file(&temp_path).ok();
+        }
+    }
+
     /// Путь к закреплённому сертификату сервера — рядом с agent.token.
     fn server_cert_path(&self) -> PathBuf {
         self.token_path
@@ -86,9 +127,38 @@ impl Credentials {
     }
 }
 
+/// Рекурсивно (с ограничением глубины) удаляет *.part-файлы — недокачанные остатки
+/// прерванных передач. Запускается один раз при старте агента.
+fn cleanup_orphaned_part_files(dir: &str) {
+    fn walk(path: &std::path::Path, depth: u32, removed: &mut u32) {
+        if depth > 8 {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(path) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let entry_path = entry.path();
+            if entry_path.is_dir() {
+                walk(&entry_path, depth + 1, removed);
+            } else if entry_path.extension().is_some_and(|ext| ext == "part")
+                && std::fs::remove_file(&entry_path).is_ok()
+            {
+                *removed += 1;
+            }
+        }
+    }
+    let mut removed = 0u32;
+    walk(std::path::Path::new(dir), 0, &mut removed);
+    if removed > 0 {
+        tracing::info!(removed, dir, "cleaned up orphaned .part files");
+    }
+}
+
 pub async fn run_agent(
     config: Arc<AgentConfig>,
     token_path: PathBuf,
+    config_path: PathBuf,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
     let console = ConsoleManager::new(config.clone());
@@ -97,7 +167,13 @@ pub async fn run_agent(
         fs::create_dir_all(parent).ok();
         restrict_file_acl(parent);
     }
-    let credentials = Arc::new(Credentials { token_path });
+    // Подчистка .part-файлов, оставшихся после аварийного завершения/обрыва —
+    // иначе они копятся в storage_dir бесконечно.
+    cleanup_orphaned_part_files(&config.files.storage_dir);
+    let credentials = Arc::new(Credentials {
+        token_path,
+        config_path,
+    });
     let mut delay = config.agent.reconnect_delay_sec.max(1);
     loop {
         if *shutdown.borrow() {
@@ -244,6 +320,10 @@ async fn connect_once(
                 tracing::error!(%error, "failed to persist enrolled token; will retry enrollment");
                 anyhow::bail!("failed to save agent token: {error:#}");
             }
+            // Токен надёжно сохранён — только теперь затираем install key в конфиге.
+            // Порядок важен: если бы затёрли до сохранения токена и save упал,
+            // машина потеряла бы оба способа регистрации.
+            credentials.strip_install_key();
             tracing::info!(
                 %server,
                 agent_id = %config.agent.id,
@@ -270,6 +350,10 @@ async fn connect_once(
     }
 
     let transfers = Arc::new(Mutex::new(HashMap::<String, TransferState>::new()));
+    // Negative cache недавно отменённых transfer id: если FileCancel пришёл
+    // ЧУТЬ раньше FileBegin (гонка на сервере), без кэша begin создал бы .part-файл,
+    // который некому было бы отменить. Кольцевой буфер — память не растёт.
+    let cancelled_ids = Arc::new(Mutex::new(std::collections::VecDeque::<String>::new()));
     let heartbeat_secs = config.agent.heartbeat_interval_sec.max(5);
     let dead_after = Duration::from_secs(config.agent.dead_connection_timeout_sec.max(15));
     let mut heartbeat = tokio::time::interval(Duration::from_secs(heartbeat_secs));
@@ -305,7 +389,7 @@ async fn connect_once(
                     Some(Ok(line)) => {
                         last_inbound = std::time::Instant::now();
                         match Message::decode(&line) {
-                            Ok(message) => handle_message(config.clone(), credentials.clone(), console.clone(), transfers.clone(), outbound.clone(), message).await,
+                            Ok(message) => handle_message(config.clone(), credentials.clone(), console.clone(), transfers.clone(), cancelled_ids.clone(), outbound.clone(), message).await,
                             Err(error) => tracing::warn!(%error, "invalid server message"),
                         }
                     }
@@ -334,6 +418,7 @@ async fn handle_message(
     credentials: Arc<Credentials>,
     console: ConsoleManager,
     transfers: Arc<Mutex<HashMap<String, TransferState>>>,
+    cancelled_ids: Arc<Mutex<std::collections::VecDeque<String>>>,
     outbound: mpsc::Sender<String>,
     message: Message,
 ) {
@@ -396,18 +481,40 @@ async fn handle_message(
             destination,
             after_action,
         } => {
-            file_begin(
-                config,
-                transfers,
-                outbound,
-                transfer_id,
-                file_name,
-                size_bytes,
-                sha256,
-                destination,
-                after_action,
-            )
-            .await;
+            let was_cancelled = cancelled_ids.lock().await.contains(&transfer_id);
+            if was_cancelled {
+                // FileCancel опередил FileBegin: игнорируем начало передачи —
+                // иначе .part-файл остался бы висеть до перезапуска агента.
+                tracing::info!(%transfer_id, "ignoring FileBegin for recently cancelled transfer");
+                let _ = send_message(
+                    &outbound,
+                    &Message::FileResult {
+                        transfer_id,
+                        status: TaskStatus::Cancelled,
+                        sha256_ok: false,
+                        saved_path: None,
+                        action_status: None,
+                        exit_code: None,
+                        stdout: String::new(),
+                        stderr: String::new(),
+                        error: Some("cancelled before start".into()),
+                    },
+                )
+                .await;
+            } else {
+                file_begin(
+                    config,
+                    transfers,
+                    outbound,
+                    transfer_id,
+                    file_name,
+                    size_bytes,
+                    sha256,
+                    destination,
+                    after_action,
+                )
+                .await;
+            }
         }
         Message::FileChunk {
             transfer_id,
@@ -423,6 +530,13 @@ async fn handle_message(
             transfer_id,
             reason,
         } => {
+            {
+                let mut cache = cancelled_ids.lock().await;
+                cache.push_back(transfer_id.clone());
+                while cache.len() > 64 {
+                    cache.pop_front();
+                }
+            }
             cancel_transfer(transfers.clone(), &transfer_id).await;
             let _ = send_message(
                 &outbound,

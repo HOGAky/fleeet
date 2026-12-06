@@ -3,3 +3,5 @@ testdata/
 *.pem
 AGENTS.md
 server/resources/
+server.toml
+agent.toml

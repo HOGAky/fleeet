@@ -11,9 +11,9 @@ storage_dir = "D:\\syscont\\testdata\\server_files"
 max_file_size_mb = 2048
 
 [security]
-install_key = "fkc_install_integration-test-key-32chars00000000000000000000000000"
+install_key = "CHANGE-ME-generate-or-copy-from-first-run"
 allow_auto_approve = false
-agent_token = "integration-test-token-32-characters"
+agent_token = ""
 allowed_file_dirs = ["D:\\syscont\\testdata\\agent_files"]
 allowed_extensions = [".bat", ".cmd", ".exe", ".msi", ".zip", ".ps1", ".txt", ".json", ".ini", ".cfg"]
 

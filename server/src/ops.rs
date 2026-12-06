@@ -354,6 +354,56 @@ async fn send_file_to_agent(
     )
     .await;
 
+    if result.is_ok() {
+        // Таймаут ожидания FileResult. Файл передан, но если агент оборвался и
+        // успел переподключиться ДО того, как сервер заметил разрыв, cleanup
+        // передачу не пометит — без таймаута она висела бы в состоянии
+        // «ожидание подтверждения» бесконечно. Запас: запись на диск плюс
+        // возможный запуск с таймаутом действия.
+        let wait_cap = std::time::Duration::from_secs(
+            timeout_sec.min(state.config.execution.max_timeout_sec) + 600,
+        );
+        let started = std::time::Instant::now();
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            let settled = state
+                .ui
+                .read()
+                .ok()
+                .and_then(|ui| {
+                    ui.operations
+                        .iter()
+                        .find(|entry| entry.task_id == transfer_id)
+                        .map(|entry| {
+                            !matches!(entry.status, TaskStatus::Queued | TaskStatus::Running)
+                        })
+                })
+                // Записи могли вытеснить из памяти UI — тогда передача точно завершена.
+                .unwrap_or(true);
+            if settled {
+                break;
+            }
+            if started.elapsed() > wait_cap {
+                state.finish_operation(
+                    &agent_id,
+                    &transfer_id,
+                    TaskStatus::Failed,
+                    None,
+                    String::new(),
+                    String::new(),
+                    Some("Таймаут ожидания подтверждения от агента".into()),
+                );
+                if let Ok(mut ui) = state.ui.write() {
+                    if let Some(progress) = ui.transfer_progress.get_mut(&transfer_id) {
+                        progress.status = "таймаут подтверждения".into();
+                        progress.retryable = true;
+                        progress.finished_at = Some(Utc::now());
+                    }
+                }
+                break;
+            }
+        }
+    }
     if let Err(error) = result {
         if error.to_string() == TRANSFER_ABORTED_BY_AGENT {
             return;
@@ -417,19 +467,34 @@ async fn send_file_inner(
         anyhow::bail!(TRANSFER_CANCELLED);
     }
 
-    state
-        .send_message(
-            agent_id,
-            &Message::FileBegin {
-                transfer_id: transfer_id.to_string(),
-                file_name: file_name.to_string(),
-                size_bytes: size,
-                sha256: sha256.to_string(),
-                destination: destination.to_string(),
-                after_action,
-            },
-        )
-        .await?;
+    // Привязка к epoch подключения: захватываем sender ОДИН раз. Если агент
+    // отключится и быстро переподключится, этот sender умрёт вместе со старым
+    // соединением — chunks не попадут в новое, где агент не знает transfer state
+    // и молча игнорировал бы их, оставляя сервер в вечном ожидании.
+    let Some((_epoch, sender)) = state.connection_sender(agent_id) else {
+        anyhow::bail!("ПК offline, файл не отправлен");
+    };
+    let send_epoch = |message: &Message| {
+        let sender = sender.clone();
+        let encoded = message.encode();
+        async move {
+            let encoded = encoded?;
+            sender
+                .send(encoded)
+                .await
+                .context("connection closed mid-transfer")
+        }
+    };
+
+    send_epoch(&Message::FileBegin {
+        transfer_id: transfer_id.to_string(),
+        file_name: file_name.to_string(),
+        size_bytes: size,
+        sha256: sha256.to_string(),
+        destination: destination.to_string(),
+        after_action,
+    })
+    .await?;
 
     let mut file = tokio::fs::File::open(source_path)
         .await
@@ -464,16 +529,12 @@ async fn send_file_inner(
         if read == 0 {
             break;
         }
-        state
-            .send_message(
-                agent_id,
-                &Message::FileChunk {
-                    transfer_id: transfer_id.to_string(),
-                    offset,
-                    data_base64: BASE64.encode(&buffer[..read]),
-                },
-            )
-            .await?;
+        send_epoch(&Message::FileChunk {
+            transfer_id: transfer_id.to_string(),
+            offset,
+            data_base64: BASE64.encode(&buffer[..read]),
+        })
+        .await?;
         offset += read as u64;
         if let Ok(mut ui) = state.ui.write() {
             if let Some(progress) = ui.transfer_progress.get_mut(transfer_id) {
@@ -482,14 +543,10 @@ async fn send_file_inner(
             }
         }
     }
-    state
-        .send_message(
-            agent_id,
-            &Message::FileEnd {
-                transfer_id: transfer_id.to_string(),
-            },
-        )
-        .await?;
+    send_epoch(&Message::FileEnd {
+        transfer_id: transfer_id.to_string(),
+    })
+    .await?;
     if let Ok(mut ui) = state.ui.write() {
         if let Some(progress) = ui.transfer_progress.get_mut(transfer_id) {
             progress.bytes_sent = size;
