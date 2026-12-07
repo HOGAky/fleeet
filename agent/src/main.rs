@@ -34,10 +34,31 @@ struct Args {
     install: bool,
     #[arg(long)]
     uninstall: bool,
+    /// Скрытый режим второй фазы самообновления: запускается отсоединённо
+    /// процессом-фазой 1, пользователю не предназначен.
+    #[arg(long, hide = true)]
+    update_worker: bool,
 }
 
 fn main() -> Result<()> {
     let args = Args::parse();
+    // Фаза 2 самообновления: отсоединённый воркер, ничего кроме подмены бинаря.
+    if args.update_worker {
+        return service::run_update_worker();
+    }
+    // Запуск из стейджинг-каталога файловых передач не как служба означает, что
+    // сервер прислал этот exe с включённым «запустить после загрузки» — то есть
+    // это инжекция обновления. Перезапускаемся отсоединённым воркером и сразу
+    // завершаемся: агент убьёт отслеживаемых детей при остановке службы.
+    if !args.install && !args.service && !args.uninstall {
+        if let Ok(exe) = std::env::current_exe() {
+            if service::is_staged_update_launch(&exe) {
+                println!("Staged update detected: spawning detached update worker");
+                service::launch_detached_worker(&exe)?;
+                return Ok(());
+            }
+        }
+    }
     // Двойной клик по fleetcontrol-setup.exe (без аргументов): если в хвост
     // приклеен комплект — это установщик, а не запуск агента.
     let bare_double_click = std::env::args_os().len() <= 1;

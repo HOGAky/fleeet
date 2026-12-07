@@ -148,6 +148,112 @@ pub fn uninstall_service() -> Result<()> {
     Ok(())
 }
 
+// ---------- Самообновление через «отправил файл и запустил» ----------
+//
+// Сценарий: сервер передаёт новый agent.exe в стейджинг-каталог файловых
+// передач и запускает его после загрузки. Запущенный процесс — дочерний для
+// службы старого агента и отслеживается ею: при остановке службы его убьют.
+// Поэтому работа двухфазная:
+//   фаза 1 (этот процесс) — порождает отсоединённую копию себя с флагом
+//     --update-worker и немедленно завершается (сервер видит успешный запуск);
+//   фаза 2 (воркер) — уже не отслеживается агентом: ждёт, останавливает службу,
+//     подменяет бинарь службы собой, запускает службу и удаляет свой файл.
+
+/// Каталог стейджинга файловых передач: единственное место, куда серверу
+/// разрешено складывать exe, поэтому запуск отсюда означает инжекцию обновления.
+pub fn staging_files_dir() -> PathBuf {
+    PathBuf::from(PROGRAM_DATA_DIR).join("files")
+}
+
+/// True, если текущий exe запущен из стейджинг-каталога при установленной службе.
+pub fn is_staged_update_launch(exe: &Path) -> bool {
+    exe.starts_with(staging_files_dir()) && service_exists()
+}
+
+/// Фаза 1: отсоединённый запуск воркера. DETACHED_PROCESS + новая группа процессов —
+/// воркер не получает ctrl-событий родителя и не убивается при остановке службы.
+pub fn launch_detached_worker(exe: &Path) -> Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        Command::new(exe)
+            .arg("--update-worker")
+            .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|e| anyhow::anyhow!("spawn detached update worker: {e}"))?;
+    }
+    Ok(())
+}
+
+/// Путь к бинарю службы из SCM; при неудаче — дефолтный каталог установки.
+fn service_binary_path() -> PathBuf {
+    if let Ok(output) = hidden_command("sc.exe").args(["qc", SERVICE_NAME]).output() {
+        let text = crate::encoding::decode_console_output(&output.stdout);
+        for line in text.lines() {
+            let line = line.trim();
+            if line.starts_with("BINARY_PATH_NAME") {
+                if let Some(rest) = line.split_once(':').map(|pair| pair.1) {
+                    let rest = rest.trim();
+                    if let Some(stripped) = rest.strip_prefix('"') {
+                        if let Some(end) = stripped.find('"') {
+                            return PathBuf::from(&stripped[..end]);
+                        }
+                    }
+                    let cut = rest.split(" --").next().unwrap_or(rest);
+                    return PathBuf::from(cut.trim().trim_matches('"'));
+                }
+            }
+        }
+    }
+    PathBuf::from(INSTALL_DIR).join("agent.exe")
+}
+
+/// Фаза 2: подмена бинаря службы с перезапуском. Запускается отсоединённо,
+/// поэтому переживает остановку службы, которую сам же и выполняет.
+pub fn run_update_worker() -> Result<()> {
+    let exe = std::env::current_exe()?;
+    // Даже если фаза 1 ещё не завершилась — не страшно, службу останавливаем
+    // с запасом: сначала ждём, потом стоп.
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    let target = service_binary_path();
+    let _ = hidden_command("net.exe")
+        .args(["stop", SERVICE_NAME])
+        .status();
+    // Служба отпускает exe не мгновенно — пробуем копировать до минуты.
+    let mut copied = false;
+    for _ in 0..120 {
+        if std::fs::copy(&exe, &target).is_ok() {
+            copied = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    // Службу поднимаем в любом случае: если подмена не удалась, вернётся
+    // старая версия — это лучше, чем оставить ПК без агента.
+    let _ = hidden_command("net.exe")
+        .args(["start", SERVICE_NAME])
+        .status();
+    if copied {
+        // Свой файл из стейджинга удаляем через отложенный cmd: работающий
+        // exe сам себя удалить не может, а через 2 секунды этот процесс завершится.
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const DETACHED_PROCESS: u32 = 0x0000_0008;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let cleanup = format!("timeout /t 2 /nobreak >nul & del \"{}\"", exe.display());
+            let _ = Command::new("cmd.exe")
+                .args(["/c", &cleanup])
+                .creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW)
+                .spawn();
+        }
+    }
+    Ok(())
+}
+
 fn service_exists() -> bool {
     hidden_command("sc.exe")
         .args(["query", SERVICE_NAME])
