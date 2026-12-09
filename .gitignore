@@ -5,3 +5,6 @@ AGENTS.md
 server/resources/
 server.toml
 agent.toml
+
+# External-executor spec documents: local working copies, not part of the repo
+docs/operator-tier-tz.md
