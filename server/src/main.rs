@@ -205,11 +205,17 @@ fn main() -> Result<()> {
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("."));
         let storage_dir = config.files.storage_dir.clone();
+        let log_file_name = resolve_log_path(&config, &config_path)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("fleetcontrol-server.log")
+            .to_string();
         runtime.spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(6 * 3600));
             loop {
                 interval.tick().await;
                 cleanup_console_logs(&log_dir);
+                cleanup_old_logs(&log_dir, &log_file_name);
                 crate::opnet::cleanup_stale_operator_uploads(&storage_dir);
             }
         });
@@ -440,7 +446,7 @@ fn init_logging(
     std::fs::create_dir_all(directory).ok();
     cleanup_old_logs(directory, file_name);
     cleanup_console_logs(directory);
-    // Дневная ротация + автоочистка старше 24 часов — как на агентах.
+    // Дневная ротация + автоочистка старше 7 суток (при старте и каждые 6 часов).
     let appender = tracing_appender::rolling::daily(directory, file_name);
     let (writer, guard) = tracing_appender::non_blocking(appender);
     let filter =
@@ -482,12 +488,14 @@ fn cleanup_console_logs(directory: &std::path::Path) {
     }
 }
 
-/// Удаляет ротированные логи старше 24 часов (формат `server.log.YYYY-MM-DD`).
+/// Удаляет ротированные логи старше 7 суток (формат `server.log.YYYY-MM-DD`).
+/// Неделя — компромисс: хватает для ретроспективной диагностики инцидентов,
+/// при этом каталог не разрастается (по файлу в день, info-уровень — килобайты).
 fn cleanup_old_logs(directory: &std::path::Path, file_name: &str) {
     let Ok(entries) = std::fs::read_dir(directory) else {
         return;
     };
-    let max_age = std::time::Duration::from_secs(24 * 3600);
+    let max_age = std::time::Duration::from_secs(7 * 24 * 3600);
     let now = std::time::SystemTime::now();
     for entry in entries.flatten() {
         let Some(name) = entry.file_name().to_str().map(|n| n.to_string()) else {
