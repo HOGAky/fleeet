@@ -95,7 +95,7 @@ fn main() -> Result<()> {
     let config = Arc::new(load_or_create(&config_path)?);
     cleanup_stale_preset_files(&config.files.storage_dir);
     crate::opnet::cleanup_all_operator_uploads_on_startup(&config.files.storage_dir);
-    let _log_guard = init_logging(&config);
+    let _log_guard = init_logging(&config, &config_path);
     // rustls 0.23: явно устанавливаем криптопровайдер aws-lc-rs как процессный по умолчанию.
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
@@ -199,7 +199,7 @@ fn main() -> Result<()> {
     // Периодическая чистка консольных логов и стейджинга загрузок операторов:
     // сервер может работать неделями без перезапуска.
     {
-        let log_dir = PathBuf::from(&config.logging.file)
+        let log_dir = resolve_log_path(&config, &config_path)
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
             .map(PathBuf::from)
@@ -409,8 +409,26 @@ async fn run_self_test(network: NetworkState) {
     std::process::exit(0);
 }
 
-fn init_logging(config: &ServerConfig) -> Option<tracing_appender::non_blocking::WorkerGuard> {
+/// Относительный путь лога резолвится от каталога конфига, а не от рабочей
+/// директории процесса: при автозапуске через планировщик cwd — System32,
+/// и логи иначе теряются там вместо ProgramData.
+fn resolve_log_path(config: &ServerConfig, config_path: &std::path::Path) -> PathBuf {
     let path = PathBuf::from(&config.logging.file);
+    if path.is_absolute() {
+        return path;
+    }
+    config_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map(|parent| parent.join(&path))
+        .unwrap_or(path)
+}
+
+fn init_logging(
+    config: &ServerConfig,
+    config_path: &std::path::Path,
+) -> Option<tracing_appender::non_blocking::WorkerGuard> {
+    let path = resolve_log_path(config, config_path);
     let directory = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
