@@ -1,3 +1,5 @@
+#![cfg_attr(not(test), windows_subsystem = "windows")]
+
 mod config;
 mod deploy;
 mod discovery;
@@ -5,6 +7,7 @@ mod http;
 mod installer;
 mod journal;
 mod net;
+mod opnet;
 mod ops;
 mod presets;
 mod registry;
@@ -40,11 +43,43 @@ struct Args {
     #[arg(long)]
     no_gui: bool,
     /// Run an automated end-to-end check against the first connected agent and exit.
-    #[arg(long)]
+    #[arg(long, alias = "selftest")]
     self_test: bool,
 }
 
+#[cfg(windows)]
+fn attach_console_for_cli(alloc_fallback: bool) {
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::System::Console::{
+        AllocConsole, AttachConsole, GetStdHandle, ATTACH_PARENT_PROCESS, STD_OUTPUT_HANDLE,
+    };
+    unsafe {
+        let stdout = GetStdHandle(STD_OUTPUT_HANDLE);
+        let has_redirected_stdout = !stdout.is_null() && stdout != INVALID_HANDLE_VALUE;
+        if !has_redirected_stdout && AttachConsole(ATTACH_PARENT_PROCESS) == 0 && alloc_fallback {
+            AllocConsole();
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn attach_console_for_cli(_alloc_fallback: bool) {}
+
+fn maybe_attach_cli_console() {
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    let is_selftest_or_headless = raw_args
+        .iter()
+        .any(|arg| matches!(arg.as_str(), "--self-test" | "--selftest" | "--no-gui"));
+    let is_help_or_version = raw_args
+        .iter()
+        .any(|arg| matches!(arg.as_str(), "-h" | "--help" | "-V" | "--version"));
+    if is_selftest_or_headless || is_help_or_version {
+        attach_console_for_cli(is_selftest_or_headless);
+    }
+}
+
 fn main() -> Result<()> {
+    maybe_attach_cli_console();
     let args = Args::parse();
     // Самоустановка при первом запуске release-бинарника: копирование в Program Files,
     // правило брандмауэра, автозапуск. В dev-режиме (debug-сборка с локальным server.toml) пропускаем.
@@ -59,6 +94,7 @@ fn main() -> Result<()> {
     let config_path = args.config.unwrap_or_else(default_config_path);
     let config = Arc::new(load_or_create(&config_path)?);
     cleanup_stale_preset_files(&config.files.storage_dir);
+    crate::opnet::cleanup_all_operator_uploads_on_startup(&config.files.storage_dir);
     let _log_guard = init_logging(&config);
     // rustls 0.23: явно устанавливаем криптопровайдер aws-lc-rs как процессный по умолчанию.
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
@@ -139,11 +175,14 @@ fn main() -> Result<()> {
         cert = %server_tls.cert_pem_path.display(),
         "TLS enabled; distribute server-cert.pem to agents for certificate pinning"
     );
-    println!("Server certificate SHA-256 pin: {}", server_tls.cert_pin);
+    if args.no_gui || args.self_test {
+        println!("Server certificate SHA-256 pin: {}", server_tls.cert_pin);
+    }
     let tls_acceptor = tokio_rustls::TlsAcceptor::from(server_tls.config.clone());
     let cert_pem_bytes = std::fs::read(&server_tls.cert_pem_path).unwrap_or_default();
     let network = NetworkState::new(
         config.clone(),
+        config_path.clone(),
         ui.clone(),
         journal,
         registry,
@@ -157,19 +196,21 @@ fn main() -> Result<()> {
     // включает её вручную на вкладке развёртывания на 15 минут; URL содержит
     // одноразовый токен (см. ui.rs / http.rs).
 
-    // Периодическая чистка консольных логов: сервер может работать неделями
-    // без перезапуска, а стартовая чистка её не покроет.
+    // Периодическая чистка консольных логов и стейджинга загрузок операторов:
+    // сервер может работать неделями без перезапуска.
     {
         let log_dir = PathBuf::from(&config.logging.file)
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("."));
+        let storage_dir = config.files.storage_dir.clone();
         runtime.spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(6 * 3600));
             loop {
                 interval.tick().await;
                 cleanup_console_logs(&log_dir);
+                crate::opnet::cleanup_stale_operator_uploads(&storage_dir);
             }
         });
     }
@@ -185,6 +226,13 @@ fn main() -> Result<()> {
                     ui.server_error = Some(error.to_string());
                 }
             }
+        });
+    }
+
+    {
+        let op_network = network.clone();
+        runtime.spawn(async move {
+            crate::opnet::run_operator_server(op_network).await;
         });
     }
 

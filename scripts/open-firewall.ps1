@@ -1,34 +1,41 @@
 ﻿#Requires -RunAsAdministrator
 param(
     # Управляющая подсеть, с которой разрешены подключения агентов. Пусто = любые адреса.
-    # Пока в протоколе нет TLS, порт не следует открывать шире изолированной LAN/VPN.
     [string]$RemoteAddress = "",
-    [int]$Port = 9000
+    [int]$Port = 9000,
+    [int]$OperatorPort = 9002,
+    [switch]$SkipOperator
 )
 $ErrorActionPreference = "Stop"
 
-$ruleName = "FleetControl Server $Port"
-
-# Идемпотентность: повторный запуск не создаёт дубликаты правила.
-$existing = Get-NetFirewallRule -DisplayName $ruleName -ErrorAction SilentlyContinue
-if ($existing) {
-    Remove-NetFirewallRule -DisplayName $ruleName
+function Ensure-InboundRule {
+    param(
+        [string]$RuleName,
+        [int]$LocalPort,
+        [string]$Remote
+    )
+    $existing = Get-NetFirewallRule -DisplayName $RuleName -ErrorAction SilentlyContinue
+    if ($existing) {
+        Remove-NetFirewallRule -DisplayName $RuleName
+    }
+    $params = @{
+        DisplayName = $RuleName
+        Direction   = "Inbound"
+        Protocol    = "TCP"
+        LocalPort   = $LocalPort
+        Action      = "Allow"
+        Profile     = "Domain,Private"
+    }
+    if (-not [string]::IsNullOrWhiteSpace($Remote)) {
+        $params.RemoteAddress = $Remote
+    }
+    New-NetFirewallRule @params | Out-Null
 }
 
-$params = @{
-    DisplayName = $ruleName
-    Direction   = "Inbound"
-    Protocol    = "TCP"
-    LocalPort   = $Port
-    Action      = "Allow"
-    # Только доменные/частные сети: порт управления не должен быть доступен из публичных профилей.
-    Profile     = "Domain,Private"
-}
-if (-not [string]::IsNullOrWhiteSpace($RemoteAddress)) {
-    $params.RemoteAddress = $RemoteAddress
-}
-New-NetFirewallRule @params | Out-Null
-Write-Host "Входящий TCP-порт $Port открыт (профили: Domain, Private)"
-if ([string]::IsNullOrWhiteSpace($RemoteAddress)) {
-    Write-Warning "Правило не ограничено по удалённым адресам. До внедрения TLS рекомендуется указать -RemoteAddress с подсетью агентов."
+Ensure-InboundRule -RuleName "FleetControl Server $Port" -LocalPort $Port -Remote $RemoteAddress
+Write-Host "Входящий TCP-порт $Port (агенты) открыт (профили: Domain, Private)"
+
+if (-not $SkipOperator) {
+    Ensure-InboundRule -RuleName "FleetControl-Operator" -LocalPort $OperatorPort -Remote $RemoteAddress
+    Write-Host "Входящий TCP-порт $OperatorPort (оператор) открыт (профили: Domain, Private)"
 }

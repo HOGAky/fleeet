@@ -1,35 +1,19 @@
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
+pub use fleetcontrol_shared::AgentStatus;
 use rusqlite::{params, Connection};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use uuid::Uuid;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AgentStatus {
-    Pending,
-    Active,
-    Revoked,
-    Blocked,
-}
-
-impl AgentStatus {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Pending => "pending",
-            Self::Active => "active",
-            Self::Revoked => "revoked",
-            Self::Blocked => "blocked",
-        }
-    }
-
-    pub fn parse(value: &str) -> Self {
-        match value {
-            "active" => Self::Active,
-            "revoked" => Self::Revoked,
-            "blocked" => Self::Blocked,
-            _ => Self::Pending,
-        }
-    }
+#[derive(Debug, Clone)]
+pub struct OperatorRecord {
+    pub operator_id: String,
+    pub token_hash: String,
+    pub label: String,
+    pub created_at: DateTime<Utc>,
+    pub last_seen: Option<DateTime<Utc>>,
+    pub revoked: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -82,6 +66,14 @@ impl Registry {
                 status TEXT NOT NULL DEFAULT 'pending',
                 created_at TEXT NOT NULL,
                 last_seen TEXT
+            );
+            CREATE TABLE IF NOT EXISTS operators (
+                operator_id TEXT PRIMARY KEY,
+                token_hash TEXT NOT NULL,
+                label TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                last_seen TEXT,
+                revoked INTEGER NOT NULL DEFAULT 0
             );
             "#,
         )?;
@@ -301,6 +293,146 @@ impl Registry {
         }
         Ok(())
     }
+
+    pub fn create_operator(&self, label: &str) -> Result<(OperatorRecord, String)> {
+        let trimmed: String = label.trim().chars().take(64).collect();
+        let label = if trimmed.is_empty() {
+            "Оператор".to_string()
+        } else {
+            trimmed
+        };
+        let operator_id = format!("op-{}", Uuid::new_v4());
+        let token = fleetcontrol_shared::generate_operator_token();
+        let token_hash = fleetcontrol_shared::sha256_hex(&token);
+        let created_at = Utc::now();
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|_| anyhow::anyhow!("registry lock poisoned"))?;
+        connection
+            .execute(
+                "INSERT INTO operators(operator_id, token_hash, label, created_at, last_seen, revoked)
+                 VALUES (?1, ?2, ?3, ?4, NULL, 0)",
+                params![operator_id, token_hash, label, created_at.to_rfc3339()],
+            )
+            .context("insert operator")?;
+        Ok((
+            OperatorRecord {
+                operator_id,
+                token_hash,
+                label,
+                created_at,
+                last_seen: None,
+                revoked: false,
+            },
+            token,
+        ))
+    }
+
+    pub fn list_operators(&self) -> Vec<OperatorRecord> {
+        let Ok(connection) = self.connection.lock() else {
+            return Vec::new();
+        };
+        let mut stmt = match connection.prepare(
+            "SELECT operator_id, token_hash, label, created_at, last_seen, revoked
+             FROM operators ORDER BY created_at DESC",
+        ) {
+            Ok(stmt) => stmt,
+            Err(_) => return Vec::new(),
+        };
+        let rows = stmt.query_map([], operator_from_row);
+        rows.map(|rows| rows.flatten().collect())
+            .unwrap_or_default()
+    }
+
+    pub fn active_operator_count(&self) -> usize {
+        self.list_operators()
+            .into_iter()
+            .filter(|op| !op.revoked)
+            .count()
+    }
+
+    pub fn find_operator_by_token(&self, token: &str) -> Option<OperatorRecord> {
+        if token.len() < 32 {
+            return None;
+        }
+        let presented_hash = fleetcontrol_shared::sha256_hex(token);
+        let operators = self.list_operators();
+        let mut matched: Option<OperatorRecord> = None;
+        for record in operators {
+            let eq = fleetcontrol_shared::constant_time_eq(&presented_hash, &record.token_hash);
+            if eq && !record.revoked && matched.is_none() {
+                matched = Some(record);
+            }
+        }
+        matched
+    }
+
+    pub fn touch_operator(&self, operator_id: &str) -> Result<()> {
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|_| anyhow::anyhow!("registry lock poisoned"))?;
+        connection
+            .execute(
+                "UPDATE operators SET last_seen=?2 WHERE operator_id=?1",
+                params![operator_id, Utc::now().to_rfc3339()],
+            )
+            .context("update operator last_seen")?;
+        Ok(())
+    }
+
+    pub fn revoke_operator(&self, operator_id: &str) -> Result<()> {
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|_| anyhow::anyhow!("registry lock poisoned"))?;
+        let affected = connection
+            .execute(
+                "UPDATE operators SET revoked=1 WHERE operator_id=?1",
+                params![operator_id],
+            )
+            .context("revoke operator")?;
+        if affected == 0 {
+            anyhow::bail!("operator {operator_id} not found");
+        }
+        Ok(())
+    }
+
+    pub fn rename_operator(&self, operator_id: &str, label: &str) -> Result<()> {
+        let trimmed: String = label.trim().chars().take(64).collect();
+        if trimmed.is_empty() {
+            anyhow::bail!("operator label must not be empty");
+        }
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|_| anyhow::anyhow!("registry lock poisoned"))?;
+        let affected = connection
+            .execute(
+                "UPDATE operators SET label=?2 WHERE operator_id=?1",
+                params![operator_id, trimmed],
+            )
+            .context("rename operator")?;
+        if affected == 0 {
+            anyhow::bail!("operator {operator_id} not found");
+        }
+        Ok(())
+    }
+}
+
+fn operator_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<OperatorRecord> {
+    let created_at: String = row.get(3)?;
+    let last_seen: Option<String> = row.get(4)?;
+    let revoked: i64 = row.get(5)?;
+    Ok(OperatorRecord {
+        operator_id: row.get(0)?,
+        token_hash: row.get(1)?,
+        label: row.get(2)?,
+        created_at: parse_time(&created_at),
+        last_seen: last_seen.map(|value| parse_time(&value)),
+        revoked: revoked != 0,
+    })
 }
 
 fn record_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentRecord> {
@@ -391,6 +523,44 @@ mod tests {
         assert_eq!(registry.get("pc-test").unwrap().display_name, "ряд 2");
         registry.remove("pc-test").unwrap();
         assert!(registry.get("pc-test").is_none());
+        drop(registry);
+        std::fs::remove_file(&path).ok();
+        std::fs::remove_file(path.with_extension("db-shm")).ok();
+        std::fs::remove_file(path.with_extension("db-wal")).ok();
+    }
+
+    #[test]
+    fn operator_tokens_lifecycle() {
+        let path = std::env::temp_dir().join(format!(
+            "fleetcontrol-operator-registry-test-{}.db",
+            uuid::Uuid::new_v4()
+        ));
+        let registry = Registry::open(&path).unwrap();
+        assert_eq!(registry.active_operator_count(), 0);
+
+        let (rec, token) = registry.create_operator("Админ-1").unwrap();
+        assert!(token.starts_with("fkc_operator_"));
+        assert_eq!(registry.active_operator_count(), 1);
+
+        let found = registry.find_operator_by_token(&token).unwrap();
+        assert_eq!(found.operator_id, rec.operator_id);
+        assert_eq!(found.label, "Админ-1");
+        assert!(registry
+            .find_operator_by_token("fkc_operator_wrong_token_000000000000000000000000")
+            .is_none());
+
+        registry
+            .rename_operator(&rec.operator_id, "Главный оператор")
+            .unwrap();
+        registry.touch_operator(&rec.operator_id).unwrap();
+        let found = registry.find_operator_by_token(&token).unwrap();
+        assert_eq!(found.label, "Главный оператор");
+        assert!(found.last_seen.is_some());
+
+        registry.revoke_operator(&rec.operator_id).unwrap();
+        assert_eq!(registry.active_operator_count(), 0);
+        assert!(registry.find_operator_by_token(&token).is_none());
+
         drop(registry);
         std::fs::remove_file(&path).ok();
         std::fs::remove_file(path.with_extension("db-shm")).ok();

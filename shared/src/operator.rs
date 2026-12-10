@@ -1,0 +1,626 @@
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+
+use crate::{AgentId, RunBatAction, SessionId, TaskStatus, TransferId};
+
+pub const OPERATOR_PROTOCOL_VERSION: u8 = 1;
+pub const DEFAULT_OPERATOR_PORT: u16 = 9002;
+pub const DEFAULT_OPERATION_ORIGIN: &str = "server-local";
+
+pub fn default_operation_origin() -> String {
+    DEFAULT_OPERATION_ORIGIN.to_string()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AgentStatus {
+    Pending,
+    Active,
+    Revoked,
+    Blocked,
+}
+
+impl AgentStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Active => "active",
+            Self::Revoked => "revoked",
+            Self::Blocked => "blocked",
+        }
+    }
+
+    pub fn parse(value: &str) -> Self {
+        match value {
+            "active" => Self::Active,
+            "revoked" => Self::Revoked,
+            "blocked" => Self::Blocked,
+            _ => Self::Pending,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentState {
+    pub agent_id: AgentId,
+    pub hostname: String,
+    pub ip: String,
+    pub agent_version: String,
+    pub os: String,
+    pub mac_address: Option<String>,
+    pub status: AgentStatus,
+    pub online: bool,
+    pub connected_at: Option<DateTime<Utc>>,
+    pub last_activity: Option<DateTime<Utc>>,
+    pub active_task: Option<String>,
+    pub last_result: Option<String>,
+    pub waking_since: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub display_name: String,
+}
+
+impl AgentState {
+    pub fn display_label(&self) -> &str {
+        if self.display_name.is_empty() {
+            &self.agent_id
+        } else {
+            &self.display_name
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OperationEntry {
+    pub timestamp: DateTime<Utc>,
+    pub operation_type: String,
+    pub agent_id: String,
+    pub task_id: String,
+    pub file_name: String,
+    pub status: TaskStatus,
+    pub exit_code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+    pub error: Option<String>,
+    pub details: String,
+    #[serde(default = "default_operation_origin")]
+    pub origin: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConsoleSessionState {
+    pub session_id: SessionId,
+    pub agent_id: AgentId,
+    pub shell: String,
+    pub active: bool,
+    pub opened_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TransferProgressState {
+    pub transfer_id: TransferId,
+    pub agent_id: AgentId,
+    pub file_name: String,
+    pub bytes_sent: u64,
+    pub total_bytes: u64,
+    pub status: String,
+    pub source_path: String,
+    pub destination: String,
+    pub run_after: bool,
+    pub timeout_sec: u64,
+    pub action_arguments: Vec<String>,
+    pub action_working_dir: Option<String>,
+    pub retryable: bool,
+    pub finished_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PresetShell {
+    Cmd,
+    PowerShell,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PresetInfo {
+    pub id: String,
+    pub category: String,
+    pub name: String,
+    pub description: String,
+    pub shell: PresetShell,
+    pub dangerous: bool,
+    pub script: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiscoveredHostInfo {
+    pub ip: String,
+    pub hostname: Option<String>,
+    pub smb_open: bool,
+    pub winrm_open: bool,
+    pub is_agent: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ScanProgressInfo {
+    pub in_progress: bool,
+    pub scanned: usize,
+    pub total: usize,
+    pub hosts: Vec<DiscoveredHostInfo>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeployHostResult {
+    pub ip: String,
+    pub state: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DeployProgressInfo {
+    pub in_progress: bool,
+    pub results: Vec<DeployHostResult>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OperatorKeyInfo {
+    pub operator_id: String,
+    pub label: String,
+    pub created_at: DateTime<Utc>,
+    pub last_seen: Option<DateTime<Utc>>,
+    pub revoked: bool,
+    #[serde(default)]
+    pub is_current: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct InstallerShareInfo {
+    pub active: bool,
+    pub url: Option<String>,
+    pub expires_in_sec: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServerInfo {
+    pub version: String,
+    pub hostname: String,
+    pub uptime_sec: u64,
+    pub server_cert_pin: String,
+    pub agent_port: u16,
+    pub operator_port: u16,
+    pub operator_enabled: bool,
+    pub online_agents: usize,
+    pub total_agents: usize,
+    pub max_agents: usize,
+    pub max_concurrent_transfers: usize,
+    pub chunk_size_bytes: usize,
+    pub max_file_size_mb: u64,
+    pub max_timeout_sec: u64,
+    pub default_timeout_sec: u64,
+    pub allowed_file_dirs: Vec<String>,
+    pub allowed_extensions: Vec<String>,
+    pub console_enabled: bool,
+    pub wol_enabled: bool,
+    pub wol_broadcast: String,
+    pub wol_port: u16,
+    pub allow_auto_approve: bool,
+    pub has_embedded_agent: bool,
+    pub primary_ipv4: Option<String>,
+    pub install_key: String,
+    pub installer_share: InstallerShareInfo,
+    pub scan: ScanProgressInfo,
+    pub deploy: DeployProgressInfo,
+    pub operators: Vec<OperatorKeyInfo>,
+    pub presets: Vec<PresetInfo>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct JournalFilter {
+    #[serde(default)]
+    pub agent_id: String,
+    #[serde(default)]
+    pub operation_type: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub task_id: String,
+    #[serde(default)]
+    pub file_name: String,
+    #[serde(default)]
+    pub date: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum OperatorEvent {
+    AgentUpsert {
+        seq: u64,
+        agent: AgentState,
+    },
+    AgentRemoved {
+        seq: u64,
+        agent_id: AgentId,
+    },
+    OperationAdded {
+        seq: u64,
+        entry: OperationEntry,
+    },
+    OperationUpdated {
+        seq: u64,
+        entry: OperationEntry,
+    },
+    TransferUpdate {
+        seq: u64,
+        progress: TransferProgressState,
+    },
+    TransferRemoved {
+        seq: u64,
+        transfer_id: TransferId,
+    },
+    ConsoleSessionUpsert {
+        seq: u64,
+        session: ConsoleSessionState,
+    },
+    ConsoleOutputAppended {
+        seq: u64,
+        session_id: SessionId,
+        data: String,
+    },
+    ConsoleSessionRemoved {
+        seq: u64,
+        session_id: SessionId,
+    },
+    InstallerShareChanged {
+        seq: u64,
+        active: bool,
+        url: Option<String>,
+        expires_in_sec: u64,
+    },
+    ScanUpdated {
+        seq: u64,
+        scan: ScanProgressInfo,
+    },
+    DeployUpdated {
+        seq: u64,
+        deploy: DeployProgressInfo,
+    },
+    OperatorsChanged {
+        seq: u64,
+        operators: Vec<OperatorKeyInfo>,
+    },
+    ServerConfigChanged {
+        seq: u64,
+        operator_enabled: bool,
+        install_key: String,
+    },
+}
+
+impl OperatorEvent {
+    pub fn seq(&self) -> u64 {
+        match self {
+            Self::AgentUpsert { seq, .. }
+            | Self::AgentRemoved { seq, .. }
+            | Self::OperationAdded { seq, .. }
+            | Self::OperationUpdated { seq, .. }
+            | Self::TransferUpdate { seq, .. }
+            | Self::TransferRemoved { seq, .. }
+            | Self::ConsoleSessionUpsert { seq, .. }
+            | Self::ConsoleOutputAppended { seq, .. }
+            | Self::ConsoleSessionRemoved { seq, .. }
+            | Self::InstallerShareChanged { seq, .. }
+            | Self::ScanUpdated { seq, .. }
+            | Self::DeployUpdated { seq, .. }
+            | Self::OperatorsChanged { seq, .. }
+            | Self::ServerConfigChanged { seq, .. } => *seq,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "cmd", rename_all = "snake_case")]
+pub enum OperatorCommand {
+    SendFile {
+        request_id: String,
+        targets: Vec<AgentId>,
+        upload_id: String,
+        #[serde(default)]
+        destination: Option<String>,
+        run_after: bool,
+        timeout_sec: u64,
+        #[serde(default)]
+        action_arguments: Vec<String>,
+        #[serde(default)]
+        action_working_dir: Option<String>,
+    },
+    RetryTransfer {
+        request_id: String,
+        transfer_id: TransferId,
+    },
+    CancelTransfer {
+        request_id: String,
+        agent_id: AgentId,
+        transfer_id: TransferId,
+    },
+    RunBat {
+        request_id: String,
+        targets: Vec<AgentId>,
+        action: RunBatAction,
+    },
+    RunPreset {
+        request_id: String,
+        targets: Vec<AgentId>,
+        preset_id: String,
+        #[serde(default)]
+        custom_script: Option<String>,
+        #[serde(default)]
+        custom_shell: Option<PresetShell>,
+        timeout_sec: u64,
+    },
+    ConsoleOpen {
+        request_id: String,
+        targets: Vec<AgentId>,
+        shell: String,
+    },
+    ConsoleInput {
+        session_id: SessionId,
+        data: String,
+    },
+    ConsoleClose {
+        session_id: SessionId,
+    },
+    ConsoleRemoveClosed {
+        request_id: String,
+    },
+    ConsoleSubscribe {
+        session_id: SessionId,
+    },
+    ConsoleUnsubscribe {
+        session_id: SessionId,
+    },
+    AgentBlock {
+        request_id: String,
+        agent_id: AgentId,
+    },
+    AgentUnblock {
+        request_id: String,
+        agent_id: AgentId,
+    },
+    AgentRevoke {
+        request_id: String,
+        agent_id: AgentId,
+        #[serde(default)]
+        reason: Option<String>,
+    },
+    AgentRemove {
+        request_id: String,
+        agent_id: AgentId,
+    },
+    AgentRotateToken {
+        request_id: String,
+        agent_id: AgentId,
+    },
+    AgentSetDisplayName {
+        request_id: String,
+        agent_id: AgentId,
+        display_name: String,
+    },
+    AgentApprove {
+        request_id: String,
+        agent_id: AgentId,
+    },
+    AgentReject {
+        request_id: String,
+        agent_id: AgentId,
+    },
+    AgentWake {
+        request_id: String,
+        agent_id: AgentId,
+    },
+    ScanNetwork {
+        request_id: String,
+        prefix: String,
+    },
+    Deploy {
+        request_id: String,
+        targets: Vec<String>,
+        username: String,
+        password: String,
+    },
+    InstallerShareStart {
+        request_id: String,
+    },
+    InstallerShareStop {
+        request_id: String,
+    },
+    GetJournal {
+        request_id: String,
+        filter: JournalFilter,
+        offset: usize,
+        limit: usize,
+    },
+    GetPresets {
+        request_id: String,
+    },
+    RotateInstallKey {
+        request_id: String,
+    },
+    OperatorKeyCreate {
+        request_id: String,
+        label: String,
+    },
+    OperatorKeyRevoke {
+        request_id: String,
+        operator_id: String,
+        #[serde(default)]
+        confirm_self: bool,
+    },
+    OperatorKeyRename {
+        request_id: String,
+        operator_id: String,
+        label: String,
+    },
+    SetOperatorPortEnabled {
+        request_id: String,
+        enabled: bool,
+    },
+    ServerRestart {
+        request_id: String,
+    },
+    ServerShutdown {
+        request_id: String,
+    },
+    RequestSnapshot {},
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum OperatorMessage {
+    OperatorHello {
+        protocol_version: u8,
+        token: String,
+        client_name: String,
+    },
+    OperatorAuthResult {
+        ok: bool,
+        #[serde(default)]
+        error: Option<String>,
+        #[serde(default)]
+        server_name: Option<String>,
+        #[serde(default)]
+        server_cert_pin: Option<String>,
+        #[serde(default)]
+        operator_id: Option<String>,
+        #[serde(default)]
+        operator_label: Option<String>,
+    },
+    OperatorSessionClosed {
+        reason: String,
+    },
+    Ping {
+        #[serde(default)]
+        ts_ms: u64,
+    },
+    Pong {
+        #[serde(default)]
+        ts_ms: u64,
+    },
+    OperatorSnapshot {
+        agents: Vec<AgentState>,
+        operations_recent: Vec<OperationEntry>,
+        transfers: Vec<TransferProgressState>,
+        console_sessions: Vec<ConsoleSessionState>,
+        server_info: Box<ServerInfo>,
+        seq: u64,
+    },
+    OperatorEvent {
+        event: OperatorEvent,
+    },
+    ConsoleOutputSnapshot {
+        session_id: SessionId,
+        data: String,
+    },
+    OperatorCommandAck {
+        request_id: String,
+        ok: bool,
+        #[serde(default)]
+        error: Option<String>,
+        #[serde(default)]
+        data: Option<serde_json::Value>,
+    },
+    JournalPage {
+        request_id: String,
+        entries: Vec<OperationEntry>,
+        has_more: bool,
+    },
+    PresetsResponse {
+        request_id: String,
+        presets: Vec<PresetInfo>,
+    },
+    OperatorFileUploadBegin {
+        request_id: String,
+        upload_id: String,
+        file_name: String,
+        size_bytes: u64,
+        sha256: String,
+    },
+    OperatorFileUploadChunk {
+        upload_id: String,
+        offset: u64,
+        data_base64: String,
+    },
+    OperatorFileUploadEnd {
+        request_id: String,
+        upload_id: String,
+    },
+    OperatorFileUploadCancel {
+        upload_id: String,
+    },
+    Command {
+        command: OperatorCommand,
+    },
+}
+
+impl OperatorMessage {
+    pub fn encode(&self) -> serde_json::Result<String> {
+        let mut encoded = serde_json::to_string(self)?;
+        encoded.push('\n');
+        Ok(encoded)
+    }
+
+    pub fn decode(line: &str) -> serde_json::Result<Self> {
+        serde_json::from_str(line.trim_end())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn operator_message_roundtrip() {
+        let hello = OperatorMessage::OperatorHello {
+            protocol_version: OPERATOR_PROTOCOL_VERSION,
+            token: crate::generate_operator_token(),
+            client_name: "admin-pc".into(),
+        };
+        let encoded = hello.encode().unwrap();
+        assert!(encoded.ends_with('\n'));
+        let decoded = OperatorMessage::decode(&encoded).unwrap();
+        assert!(matches!(decoded, OperatorMessage::OperatorHello { .. }));
+
+        let cmd = OperatorMessage::Command {
+            command: OperatorCommand::AgentSetDisplayName {
+                request_id: "req-1".into(),
+                agent_id: "pc-01".into(),
+                display_name: "Ряд 1".into(),
+            },
+        };
+        let encoded = cmd.encode().unwrap();
+        let decoded = OperatorMessage::decode(&encoded).unwrap();
+        assert!(matches!(
+            decoded,
+            OperatorMessage::Command {
+                command: OperatorCommand::AgentSetDisplayName { .. }
+            }
+        ));
+    }
+
+    #[test]
+    fn operation_entry_default_origin() {
+        let raw = r#"{
+            "timestamp": "2026-01-01T00:00:00Z",
+            "operation_type": "run_bat",
+            "agent_id": "pc-1",
+            "task_id": "t-1",
+            "file_name": "a.bat",
+            "status": "completed",
+            "exit_code": 0,
+            "stdout": "",
+            "stderr": "",
+            "error": null,
+            "details": ""
+        }"#;
+        let entry: OperationEntry = serde_json::from_str(raw).unwrap();
+        assert_eq!(entry.origin, DEFAULT_OPERATION_ORIGIN);
+    }
+}

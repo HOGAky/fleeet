@@ -9,6 +9,8 @@ use std::{
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServerConfig {
     pub server: ServerSection,
+    #[serde(default)]
+    pub operator: OperatorSection,
     pub files: FilesSection,
     pub security: SecuritySection,
     pub execution: ExecutionSection,
@@ -16,6 +18,34 @@ pub struct ServerConfig {
     pub logging: LoggingSection,
     #[serde(default)]
     pub wol: WolSection,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OperatorSection {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_operator_bind")]
+    pub bind_address: String,
+    #[serde(default = "default_operator_port")]
+    pub port: u16,
+}
+
+impl Default for OperatorSection {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            bind_address: default_operator_bind(),
+            port: default_operator_port(),
+        }
+    }
+}
+
+fn default_operator_bind() -> String {
+    "0.0.0.0".into()
+}
+
+fn default_operator_port() -> u16 {
+    fleetcontrol_shared::DEFAULT_OPERATOR_PORT
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -138,6 +168,7 @@ impl Default for ServerConfig {
                 chunk_size_bytes: 1024 * 1024,
                 max_message_bytes: fleetcontrol_shared::DEFAULT_MAX_MESSAGE_BYTES,
             },
+            operator: OperatorSection::default(),
             files: FilesSection {
                 storage_dir: "C:\\ProgramData\\FleetControl\\server_files".into(),
                 max_file_size_mb: 2048,
@@ -238,6 +269,9 @@ fn validate_config(config: &ServerConfig) -> Result<()> {
     if config.server.max_message_bytes < 64 * 1024 {
         bail!("server.max_message_bytes must be at least 65536");
     }
+    if config.operator.enabled && config.operator.port == 0 {
+        bail!("operator.port must be positive");
+    }
     if config.wol.enabled {
         if config
             .wol
@@ -284,6 +318,29 @@ pub fn update_install_key(path: &Path, new_key: &str) -> Result<()> {
     // Атомарная замена создаёт НОВЫЙ файл с ACL каталога, а не старого server.toml:
     // restrictive ACL надо применить заново, иначе install key становится читаемым
     // локальным пользователям после первой же ротации.
+    crate::tls::restrict_file_acl(path);
+    Ok(())
+}
+
+pub fn update_operator_enabled(path: &Path, enabled: bool) -> Result<()> {
+    let text = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+    let mut value: toml::Value =
+        toml::from_str(&text).with_context(|| format!("parse {}", path.display()))?;
+    let table = value
+        .as_table_mut()
+        .context("server config is not a toml table")?;
+    let operator = table
+        .entry("operator".to_string())
+        .or_insert_with(|| toml::Value::Table(toml::map::Map::new()));
+    let operator_table = operator
+        .as_table_mut()
+        .context("operator section is not a table")?;
+    operator_table.insert("enabled".to_string(), toml::Value::Boolean(enabled));
+    let serialized = toml::to_string_pretty(&value).context("serialize config")?;
+    let temp_path = path.with_extension("toml.tmp");
+    fs::write(&temp_path, &serialized).with_context(|| format!("write {}", temp_path.display()))?;
+    fs::rename(&temp_path, path)
+        .with_context(|| format!("replace {} with updated config", path.display()))?;
     crate::tls::restrict_file_acl(path);
     Ok(())
 }

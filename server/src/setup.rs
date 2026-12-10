@@ -128,7 +128,7 @@ pub fn auto_install() -> SetupReport {
         }
     }
 
-    // Брандмауэр: порты сервера агентов и HTTP-раздачи установщика.
+    // Брандмауэр: порты сервера агентов, операторов и HTTP-раздачи установщика.
     if ensure_firewall_rule("FleetControl Server 9000", 9000) {
         report
             .messages
@@ -137,6 +137,20 @@ pub fn auto_install() -> SetupReport {
         report
             .messages
             .push("Не удалось открыть порт 9000 — откройте вручную".into());
+    }
+    if ensure_firewall_rule(
+        "FleetControl-Operator",
+        fleetcontrol_shared::DEFAULT_OPERATOR_PORT,
+    ) {
+        report.messages.push(format!(
+            "Порт {} (оператор) открыт в брандмауэре (Domain/Private)",
+            fleetcontrol_shared::DEFAULT_OPERATOR_PORT
+        ));
+    } else {
+        report.messages.push(format!(
+            "Не удалось открыть порт {} (оператор) — откройте вручную",
+            fleetcontrol_shared::DEFAULT_OPERATOR_PORT
+        ));
     }
 
     // Автозапуск GUI сервера при входе администратора.

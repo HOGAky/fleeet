@@ -28,6 +28,28 @@ pub struct ScanState {
 
 pub type SharedScan = Arc<Mutex<ScanState>>;
 
+impl ScanState {
+    pub fn to_info(&self) -> fleetcontrol_shared::ScanProgressInfo {
+        fleetcontrol_shared::ScanProgressInfo {
+            in_progress: self.in_progress,
+            scanned: self.scanned,
+            total: self.total,
+            hosts: self
+                .hosts
+                .iter()
+                .map(|host| fleetcontrol_shared::DiscoveredHostInfo {
+                    ip: host.ip.to_string(),
+                    hostname: host.hostname.clone(),
+                    smb_open: host.smb_open,
+                    winrm_open: host.winrm_open,
+                    is_agent: host.is_agent,
+                })
+                .collect(),
+            error: self.error.clone(),
+        }
+    }
+}
+
 /// Определяет основной локальный IPv4 сервера через UDP-connect:
 /// сам пакет никуда не уходит, просто ядро выбирает исходящий интерфейс.
 pub fn primary_ipv4() -> Option<Ipv4Addr> {
@@ -53,7 +75,12 @@ pub fn primary_ipv4() -> Option<Ipv4Addr> {
 
 /// Запускает сканирование подсети /24 в фоновых потоках.
 /// `prefix` — первые три октета, например "192.168.1".
-pub fn scan_subnet(state: SharedScan, prefix: String, agent_ips: Vec<Ipv4Addr>) {
+pub fn scan_subnet(
+    state: SharedScan,
+    prefix: String,
+    agent_ips: Vec<Ipv4Addr>,
+    on_update: Option<Arc<dyn Fn() + Send + Sync>>,
+) {
     {
         let mut guard = match state.lock() {
             Ok(guard) => guard,
@@ -68,6 +95,9 @@ pub fn scan_subnet(state: SharedScan, prefix: String, agent_ips: Vec<Ipv4Addr>) 
         guard.hosts.clear();
         guard.error = None;
     }
+    if let Some(cb) = &on_update {
+        cb();
+    }
     std::thread::spawn(move || {
         let counter = Arc::new(AtomicUsize::new(1));
         let scanned = Arc::new(AtomicUsize::new(0));
@@ -81,6 +111,7 @@ pub fn scan_subnet(state: SharedScan, prefix: String, agent_ips: Vec<Ipv4Addr>) 
             let state = state.clone();
             let tx = tx.clone();
             let prefix = prefix.clone();
+            let on_update = on_update.clone();
             workers.push(std::thread::spawn(move || loop {
                 let last = counter.fetch_add(1, Ordering::Relaxed);
                 if last > 254 {
@@ -99,6 +130,11 @@ pub fn scan_subnet(state: SharedScan, prefix: String, agent_ips: Vec<Ipv4Addr>) 
                 if let Ok(mut guard) = state.lock() {
                     guard.scanned = done;
                 }
+                if done.is_multiple_of(16) {
+                    if let Some(cb) = &on_update {
+                        cb();
+                    }
+                }
             }));
         }
         drop(tx);
@@ -116,6 +152,9 @@ pub fn scan_subnet(state: SharedScan, prefix: String, agent_ips: Vec<Ipv4Addr>) 
                 guard.hosts.push(host);
                 guard.hosts.sort_by_key(|host| host.ip.octets());
             }
+            if let Some(cb) = &on_update {
+                cb();
+            }
         }
         for worker in workers {
             worker.join().ok();
@@ -123,6 +162,9 @@ pub fn scan_subnet(state: SharedScan, prefix: String, agent_ips: Vec<Ipv4Addr>) 
         if let Ok(mut guard) = state.lock() {
             guard.in_progress = false;
             guard.scanned = 254;
+        }
+        if let Some(cb) = &on_update {
+            cb();
         }
     });
 }

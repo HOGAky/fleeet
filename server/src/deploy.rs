@@ -30,6 +30,31 @@ pub struct DeployState {
 
 pub type SharedDeploy = Arc<Mutex<DeployState>>;
 
+impl DeployState {
+    pub fn to_info(&self) -> fleetcontrol_shared::DeployProgressInfo {
+        fleetcontrol_shared::DeployProgressInfo {
+            in_progress: self.in_progress,
+            results: self
+                .results
+                .iter()
+                .map(|(ip, status)| {
+                    let (state, message) = match status {
+                        DeployStatus::Pending => ("pending".into(), status.to_string()),
+                        DeployStatus::Working(_) => ("working".into(), status.to_string()),
+                        DeployStatus::Success(_) => ("success".into(), status.to_string()),
+                        DeployStatus::Failed(_) => ("failed".into(), status.to_string()),
+                    };
+                    fleetcontrol_shared::DeployHostResult {
+                        ip: ip.to_string(),
+                        state,
+                        message,
+                    }
+                })
+                .collect(),
+        }
+    }
+}
+
 pub struct DeployParams {
     pub hosts: Vec<Ipv4Addr>,
     pub username: String,
@@ -39,11 +64,19 @@ pub struct DeployParams {
     pub server_cert_pem: Vec<u8>,
 }
 
-fn set_status(state: &SharedDeploy, ip: Ipv4Addr, status: DeployStatus) {
+fn set_status(
+    state: &SharedDeploy,
+    ip: Ipv4Addr,
+    status: DeployStatus,
+    on_update: &Option<Arc<dyn Fn() + Send + Sync>>,
+) {
     if let Ok(mut guard) = state.lock() {
         if let Some(entry) = guard.results.iter_mut().find(|(host, _)| *host == ip) {
             entry.1 = status;
         }
+    }
+    if let Some(cb) = on_update {
+        cb();
     }
 }
 
@@ -54,7 +87,12 @@ fn set_status(state: &SharedDeploy, ip: Ipv4Addr, status: DeployStatus) {
 /// через `sc.exe \\host`, который умеет работать с удалённым Service Control Manager.
 /// Требования к целевому ПК: включённый "File and Printer Sharing"/админресурсы и
 /// учётная запись с правами администратора на той машине.
-pub fn deploy_agents(state: SharedDeploy, params: DeployParams, agent_binary: Vec<u8>) {
+pub fn deploy_agents(
+    state: SharedDeploy,
+    params: DeployParams,
+    agent_binary: Vec<u8>,
+    on_update: Option<Arc<dyn Fn() + Send + Sync>>,
+) {
     {
         let mut guard = match state.lock() {
             Ok(guard) => guard,
@@ -67,13 +105,16 @@ pub fn deploy_agents(state: SharedDeploy, params: DeployParams, agent_binary: Ve
             .map(|ip| (*ip, DeployStatus::Pending))
             .collect();
     }
+    if let Some(cb) = &on_update {
+        cb();
+    }
     std::thread::spawn(move || {
         let mut params = params;
         for ip in &params.hosts {
-            let result = deploy_one(*ip, &params, &agent_binary, &state);
+            let result = deploy_one(*ip, &params, &agent_binary, &state, &on_update);
             match result {
-                Ok(msg) => set_status(&state, *ip, DeployStatus::Success(msg)),
-                Err(msg) => set_status(&state, *ip, DeployStatus::Failed(msg)),
+                Ok(msg) => set_status(&state, *ip, DeployStatus::Success(msg), &on_update),
+                Err(msg) => set_status(&state, *ip, DeployStatus::Failed(msg), &on_update),
             }
         }
         // Затираем пароль в памяти сразу после завершения, а не ждём drop —
@@ -87,6 +128,9 @@ pub fn deploy_agents(state: SharedDeploy, params: DeployParams, agent_binary: Ve
         if let Ok(mut guard) = state.lock() {
             guard.in_progress = false;
         }
+        if let Some(cb) = &on_update {
+            cb();
+        }
     });
 }
 
@@ -95,8 +139,9 @@ fn deploy_one(
     params: &DeployParams,
     agent_binary: &[u8],
     state: &SharedDeploy,
+    on_update: &Option<Arc<dyn Fn() + Send + Sync>>,
 ) -> Result<String, String> {
-    let step = |text: &str| set_status(state, ip, DeployStatus::Working(text.into()));
+    let step = |text: &str| set_status(state, ip, DeployStatus::Working(text.into()), on_update);
 
     step("подключение к административному ресурсу");
     let share = format!(r"\\{ip}\C$");

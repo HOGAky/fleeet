@@ -1,11 +1,21 @@
 use chrono::{DateTime, Utc};
-use fleetcontrol_shared::TaskStatus;
+pub use fleetcontrol_shared::{
+    AgentState as AgentUi, ConsoleSessionState, OperationEntry,
+    TransferProgressState as TransferProgress,
+};
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
-use crate::registry::AgentStatus;
-
 pub type SharedUi = Arc<RwLock<UiState>>;
+
+#[derive(Debug, Clone)]
+pub struct ActiveOperatorUi {
+    pub operator_id: String,
+    pub label: String,
+    pub client_name: String,
+    pub peer_ip: String,
+    pub connected_at: DateTime<Utc>,
+}
 
 #[derive(Debug, Default)]
 pub struct UiState {
@@ -17,51 +27,7 @@ pub struct UiState {
     pub transfer_progress: HashMap<String, TransferProgress>,
     /// Сообщения автоустановки первого запуска — показываются в UI один раз.
     pub setup_messages: Vec<String>,
-}
-
-#[derive(Debug, Clone)]
-pub struct AgentUi {
-    pub agent_id: String,
-    pub hostname: String,
-    pub ip: String,
-    pub agent_version: String,
-    pub os: String,
-    pub mac_address: Option<String>,
-    pub status: AgentStatus,
-    pub online: bool,
-    pub connected_at: Option<DateTime<Utc>>,
-    pub last_activity: Option<DateTime<Utc>>,
-    pub active_task: Option<String>,
-    pub last_result: Option<String>,
-    pub waking_since: Option<DateTime<Utc>>,
-    /// Пользовательская метка ПК из реестра (пустая = показывать agent_id).
-    pub display_name: String,
-}
-
-impl AgentUi {
-    /// Метка для списков: пользовательская, если задана, иначе agent_id.
-    pub fn display_label(&self) -> &str {
-        if self.display_name.is_empty() {
-            &self.agent_id
-        } else {
-            &self.display_name
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct OperationEntry {
-    pub timestamp: DateTime<Utc>,
-    pub operation_type: String,
-    pub agent_id: String,
-    pub task_id: String,
-    pub file_name: String,
-    pub status: TaskStatus,
-    pub exit_code: Option<i32>,
-    pub stdout: String,
-    pub stderr: String,
-    pub error: Option<String>,
-    pub details: String,
+    pub active_operator: Option<ActiveOperatorUi>,
 }
 
 #[derive(Debug, Clone)]
@@ -74,22 +40,16 @@ pub struct ConsoleSessionUi {
     pub opened_at: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone)]
-pub struct TransferProgress {
-    pub transfer_id: String,
-    pub agent_id: String,
-    pub file_name: String,
-    pub bytes_sent: u64,
-    pub total_bytes: u64,
-    pub status: String,
-    pub source_path: String,
-    pub destination: String,
-    pub run_after: bool,
-    pub timeout_sec: u64,
-    pub action_arguments: Vec<String>,
-    pub action_working_dir: Option<String>,
-    pub retryable: bool,
-    pub finished_at: Option<DateTime<Utc>>,
+impl ConsoleSessionUi {
+    pub fn to_state(&self) -> ConsoleSessionState {
+        ConsoleSessionState {
+            session_id: self.session_id.clone(),
+            agent_id: self.agent_id.clone(),
+            shell: self.shell.clone(),
+            active: self.active,
+            opened_at: self.opened_at,
+        }
+    }
 }
 
 /// Сколько байт stdout/stderr хранится в памяти UI на одну операцию.
@@ -191,20 +151,19 @@ impl UiState {
         }
     }
 
-    pub fn append_console_output(&mut self, session_id: &str, data: &str) {
-        if let Some(session) = self.console_sessions.get_mut(session_id) {
-            session
-                .output
-                .push_str(&normalize_console_text(&strip_ansi_codes(data)));
-            const MAX_CONSOLE_OUTPUT: usize = 512 * 1024;
-            if session.output.len() > MAX_CONSOLE_OUTPUT {
-                let mut start = session.output.len() - MAX_CONSOLE_OUTPUT;
-                while start < session.output.len() && !session.output.is_char_boundary(start) {
-                    start += 1;
-                }
-                session.output.drain(..start);
+    pub fn append_console_output(&mut self, session_id: &str, data: &str) -> Option<String> {
+        let session = self.console_sessions.get_mut(session_id)?;
+        let normalized = normalize_console_text(&strip_ansi_codes(data));
+        session.output.push_str(&normalized);
+        const MAX_CONSOLE_OUTPUT: usize = 512 * 1024;
+        if session.output.len() > MAX_CONSOLE_OUTPUT {
+            let mut start = session.output.len() - MAX_CONSOLE_OUTPUT;
+            while start < session.output.len() && !session.output.is_char_boundary(start) {
+                start += 1;
             }
+            session.output.drain(..start);
         }
+        Some(normalized)
     }
 }
 

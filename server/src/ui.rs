@@ -87,23 +87,17 @@ pub struct FleetControlApp {
     journal_date_filter: String,
     show_install_key: bool,
 
-    scan_state: crate::discovery::SharedScan,
     scan_prefix: String,
-    deploy_state: crate::deploy::SharedDeploy,
     deploy_username: String,
     deploy_password: String,
     deploy_selected: HashSet<std::net::Ipv4Addr>,
-    installer_share: Option<InstallerShareState>,
     /// Редактирование метки ПК в таблице: (agent_id, текущий текст поля).
     alias_editing: Option<(String, String)>,
-}
-
-/// Состояние временной HTTP-раздачи установщика: выключена по умолчанию,
-/// включается вручную, сама выключается через 15 минут.
-struct InstallerShareState {
-    url: String,
-    shutdown: Arc<std::sync::atomic::AtomicBool>,
-    started: std::time::Instant,
+    /// UI управления ключами операторов.
+    new_operator_label: String,
+    created_operator_token: Option<(String, String)>,
+    operator_rename_editing: Option<(String, String)>,
+    operator_banner_dismissed: bool,
 }
 
 impl FleetControlApp {
@@ -163,19 +157,20 @@ impl FleetControlApp {
             journal_file_filter: String::new(),
             journal_date_filter: String::new(),
             show_install_key: false,
-            scan_state: Default::default(),
             scan_prefix: crate::discovery::primary_ipv4()
                 .map(|ip| {
                     let octets = ip.octets();
                     format!("{}.{}.{}", octets[0], octets[1], octets[2])
                 })
                 .unwrap_or_else(|| "192.168.1".into()),
-            deploy_state: Default::default(),
             deploy_username: ".\\Administrator".into(),
             deploy_password: String::new(),
             deploy_selected: HashSet::new(),
-            installer_share: None,
             alias_editing: None,
+            new_operator_label: String::new(),
+            created_operator_token: None,
+            operator_rename_editing: None,
+            operator_banner_dismissed: false,
         }
     }
 
@@ -210,7 +205,7 @@ impl FleetControlApp {
             ui.horizontal(|ui| {
                 ui.heading("FleetControl Server");
                 ui.separator();
-                let (running, online, offline, active_tasks) = self
+                let (running, online, offline, active_tasks, active_op) = self
                     .shared
                     .read()
                     .map(|state| {
@@ -223,9 +218,10 @@ impl FleetControlApp {
                                 .values()
                                 .filter(|agent| agent.active_task.is_some())
                                 .count(),
+                            state.active_operator.clone(),
                         )
                     })
-                    .unwrap_or((false, 0, 0, 0));
+                    .unwrap_or((false, 0, 0, 0, None));
                 if running {
                     ui.label(RichText::new("Сервер: Online").color(Color32::GREEN));
                 } else {
@@ -235,7 +231,46 @@ impl FleetControlApp {
                 ui.label(format!("Онлайн ПК: {online}"));
                 ui.label(format!("Офлайн ПК: {offline}"));
                 ui.label(format!("Активные задачи: {active_tasks}"));
+                ui.separator();
+                if let Some(op) = active_op {
+                    ui.label(
+                        RichText::new(format!("Оператор: подключён ({})", op.label))
+                            .color(Color32::from_rgb(120, 210, 255)),
+                    )
+                    .on_hover_text(format!(
+                        "Клиент: {} ({})\nID ключа: {}\nПодключён: {}",
+                        op.client_name,
+                        op.peer_ip,
+                        op.operator_id,
+                        format_local_time(op.connected_at, "%d.%m.%Y %H:%M:%S")
+                    ));
+                } else {
+                    ui.label(RichText::new("Оператор: не подключён").color(Color32::GRAY));
+                }
             });
+            if !self.operator_banner_dismissed
+                && self
+                    .network
+                    .operator_enabled
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                && self.network.registry.active_operator_count() == 0
+            {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "Операторский доступ включён (порт {}), но ключей операторов ещё нет.",
+                            self.config.operator.port
+                        ))
+                        .color(Color32::YELLOW),
+                    );
+                    if ui.small_button("Создать ключ").clicked() {
+                        self.tab = Tab::Settings;
+                    }
+                    if ui.small_button("Скрыть").clicked() {
+                        self.operator_banner_dismissed = true;
+                    }
+                });
+            }
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut self.tab, Tab::Computers, "ПК");
                 ui.selectable_value(&mut self.tab, Tab::Network, "Сеть");
@@ -1121,6 +1156,9 @@ impl FleetControlApp {
                     // они годами копятся в каталоге логов. Активные не трогаем.
                     if !removed_ids.is_empty() {
                         crate::net::delete_console_logs(&self.network, &removed_ids);
+                        for sid in &removed_ids {
+                            self.network.emit_console_session_removed(sid);
+                        }
                         self.status_message =
                             format!("Закрытые сессии и их логи удалены: {}", removed_ids.len());
                     }
@@ -1167,6 +1205,8 @@ impl FleetControlApp {
                                     });
                                 } else if let Ok(mut state) = self.shared.write() {
                                     state.console_sessions.remove(&session.session_id);
+                                    self.network
+                                        .emit_console_session_removed(&session.session_id);
                                 }
                                 if self.active_console_session.as_deref()
                                     == Some(&session.session_id)
@@ -1389,6 +1429,7 @@ impl FleetControlApp {
             ui.add(TextEdit::singleline(&mut self.scan_prefix).desired_width(110.0));
             ui.label(".0/24");
             let scanning = self
+                .network
                 .scan_state
                 .lock()
                 .map(|state| state.in_progress)
@@ -1408,13 +1449,18 @@ impl FleetControlApp {
                             .collect()
                     })
                     .unwrap_or_default();
+                let cb_net = self.network.clone();
+                let on_update: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                    cb_net.emit_scan_updated();
+                });
                 crate::discovery::scan_subnet(
-                    self.scan_state.clone(),
+                    self.network.scan_state.clone(),
                     self.scan_prefix.trim().to_string(),
                     agent_ips,
+                    Some(on_update),
                 );
             }
-            if let Ok(state) = self.scan_state.lock() {
+            if let Ok(state) = self.network.scan_state.lock() {
                 if state.in_progress {
                     ui.label(format!("сканировано {} / {}", state.scanned, state.total));
                 }
@@ -1425,6 +1471,7 @@ impl FleetControlApp {
 
         // Таблица найденных хостов.
         let hosts = self
+            .network
             .scan_state
             .lock()
             .map(|state| state.hosts.clone())
@@ -1494,6 +1541,7 @@ impl FleetControlApp {
                     .desired_width(160.0),
             );
             let deploying = self
+                .network
                 .deploy_state
                 .lock()
                 .map(|state| state.in_progress)
@@ -1510,7 +1558,7 @@ impl FleetControlApp {
         ui.label(RichText::new("Логин формата .\\Administrator — локальная учётка целевого ПК. Пароль можно оставить пустым: если на целевых ПК разрешён сетевой вход с пустым паролем, установка пройдёт. Если нет — используйте экспорт установщика ниже.").color(Color32::GRAY).small());
 
         // Результаты установки по хостам.
-        if let Ok(state) = self.deploy_state.lock() {
+        if let Ok(state) = self.network.deploy_state.lock() {
             if !state.results.is_empty() {
                 ui.separator();
                 for (ip, status) in &state.results {
@@ -1544,52 +1592,42 @@ impl FleetControlApp {
         // Раздача выключена по умолчанию: открытый HTTP с install key на весь LAN —
         // главный вектор атаки. Включается вручную на 15 минут, URL с одноразовым
         // токеном знает только администратор.
-        if self.installer_share.is_some() {
-            let expired = self.installer_share.as_ref().is_some_and(|share| {
-                share.started.elapsed() > std::time::Duration::from_secs(15 * 60)
-            });
-            if expired {
-                self.installer_share = None;
+        let share_info = self.network.installer_share_info();
+        if share_info.active {
+            if let Some(url) = &share_info.url {
+                ui.horizontal(|ui| {
+                    ui.label("На целевом ПК откройте в браузере:");
+                    ui.monospace(url);
+                    if ui.button("Копировать").clicked() {
+                        ui.ctx().copy_text(url.clone());
+                    }
+                });
             }
-        }
-        let mut stop_share = false;
-        if let Some(share) = &self.installer_share {
-            let remaining = std::time::Duration::from_secs(15 * 60)
-                .saturating_sub(share.started.elapsed())
-                .as_secs();
-            ui.horizontal(|ui| {
-                ui.label("На целевом ПК откройте в браузере:");
-                ui.monospace(&share.url);
-                if ui.button("Копировать").clicked() {
-                    ui.ctx().copy_text(share.url.clone());
-                }
-            });
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new(format!(
                         "Раздача активна, авто-выключение через {}:{:02}. Ссылку видите только вы — не публикуйте её.",
-                        remaining / 60,
-                        remaining % 60
+                        share_info.expires_in_sec / 60,
+                        share_info.expires_in_sec % 60
                     ))
                     .color(Color32::YELLOW),
                 );
                 if ui.button("Выключить сейчас").clicked() {
-                    stop_share = true;
+                    self.network.stop_installer_share();
+                    self.status_message = "Раздача установщика выключена".into();
                 }
             });
-        }
-        if stop_share {
-            if let Some(share) = self.installer_share.take() {
-                share
-                    .shutdown
-                    .store(true, std::sync::atomic::Ordering::Relaxed);
-            }
-            crate::setup::remove_firewall_rule("FleetControl Installer");
-        }
-        if self.installer_share.is_none() && !stop_share {
+        } else {
             ui.label("Без флешки: временно открыть страницу установки для ПК класса. Автоматически выключится через 15 минут.");
             if ui.button("Включить раздачу на 15 минут").clicked() {
-                self.start_installer_share();
+                match self.network.start_installer_share() {
+                    Ok(_) => {
+                        self.status_message = "Раздача установщика включена на 15 минут".into();
+                    }
+                    Err(error) => {
+                        self.status_message = error.to_string();
+                    }
+                }
             }
         }
         if ui.button("Экспортировать установщик в папку...").clicked()
@@ -1600,61 +1638,6 @@ impl FleetControlApp {
         if !crate::setup::has_embedded_agent() && crate::setup::agent_binary_bytes().is_none() {
             ui.separator();
             ui.label(RichText::new("Внимание: agent.exe не найден ни внутри сервера, ни рядом с ним. Положите fleetcontrol-agent.exe рядом с server.exe или пересоберите scripts\\build-release.ps1.").color(Color32::RED));
-        }
-    }
-
-    /// Включает временную HTTP-раздачу установщика: одноразовый токен в URL,
-    /// авто-выключение через 15 минут отдельным потоком-сторожем.
-    fn start_installer_share(&mut self) {
-        let Some(ip) = crate::discovery::primary_ipv4() else {
-            self.status_message = "Не удалось определить локальный IP сервера".into();
-            return;
-        };
-        if crate::setup::agent_binary_bytes().is_none() {
-            self.status_message = "agent.exe не найден: положите его рядом с server.exe".into();
-            return;
-        }
-        if self.network.cert_pem.is_empty() {
-            self.status_message = "Сертификат сервера ещё не создан".into();
-            return;
-        }
-        // Порт рядом с основным; крайний случай 65535 не может дать 65536.
-        let port = if self.config.server.port == u16::MAX {
-            self.config.server.port - 1
-        } else {
-            self.config.server.port + 1
-        };
-        let token = uuid::Uuid::new_v4().simple().to_string();
-        let share = crate::installer::InstallerShare {
-            server_address: format!("{}:{}", ip, self.config.server.port),
-            install_key: self.network.install_key.clone(),
-            cert_pem: self.network.cert_pem.clone(),
-        };
-        let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        match crate::http::spawn_installer_http(port, share, token.clone(), shutdown.clone()) {
-            Ok(bound_port) => {
-                crate::setup::ensure_firewall_rule("FleetControl Installer", bound_port);
-                // Сторож авто-выключения: независимо от того, на какой вкладке
-                // администратор, через 15 минут слушатель остановится.
-                let watchdog_flag = shutdown.clone();
-                std::thread::Builder::new()
-                    .name("installer-share-watchdog".into())
-                    .spawn(move || {
-                        std::thread::sleep(std::time::Duration::from_secs(15 * 60));
-                        watchdog_flag.store(true, std::sync::atomic::Ordering::Relaxed);
-                    })
-                    .ok();
-                let url = format!("http://{}:{}/{}", ip, bound_port, token);
-                self.installer_share = Some(InstallerShareState {
-                    url,
-                    shutdown,
-                    started: std::time::Instant::now(),
-                });
-                self.status_message = "Раздача установщика включена на 15 минут".into();
-            }
-            Err(error) => {
-                self.status_message = format!("Не удалось запустить раздачу: {error}");
-            }
         }
     }
 
@@ -1754,7 +1737,16 @@ impl FleetControlApp {
             install_key,
             server_cert_pem: cert_pem,
         };
-        crate::deploy::deploy_agents(self.deploy_state.clone(), params, agent_binary);
+        let cb_net = self.network.clone();
+        let on_update: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            cb_net.emit_deploy_updated();
+        });
+        crate::deploy::deploy_agents(
+            self.network.deploy_state.clone(),
+            params,
+            agent_binary,
+            Some(on_update),
+        );
         // Пароль из поля ввода затираем сразу: в params ушла копия, держать вторую
         // в памяти GUI всё время, пока открыто окно, незачем. Поле придётся ввести
         // заново при следующем развёртывании — это осознанная цена безопасности.
@@ -1766,6 +1758,7 @@ impl FleetControlApp {
     }
 
     fn settings_tab(&mut self, ui: &mut egui::Ui) {
+        ScrollArea::vertical().show(ui, |ui| {
         ui.heading("Настройки сервера");
         ui.label(format!("Файл конфигурации: {}", self.config_path.display()));
         ui.separator();
@@ -1859,6 +1852,7 @@ impl FleetControlApp {
                         if let Ok(mut key) = self.network.install_key.write() {
                             *key = new_key;
                         }
+                        self.network.emit_server_config_changed();
                         self.status_message =
                             "Install key обновлён и сохранён в server.toml. Действующие агенты не затронуты.".into();
                     }
@@ -1880,7 +1874,197 @@ impl FleetControlApp {
         });
         ui.label("Агенты проверяют сервер по этому сертификату (pinning). При первом подключении сертификат принимается по trust-on-first-use и сохраняется в server-cert.pem рядом с agent.token; для строгой установки скопируйте server-cert.pem с сервера заранее.");
         ui.separator();
+        ui.heading("Операторы (удалённое управление сервером)");
+        let op_enabled = self
+            .network
+            .operator_enabled
+            .load(std::sync::atomic::Ordering::Relaxed);
+        ui.horizontal(|ui| {
+            ui.label(format!(
+                "Операторский порт: {}:{} ({})",
+                self.config.operator.bind_address,
+                self.config.operator.port,
+                if op_enabled { "включён" } else { "выключен" }
+            ));
+            let toggle_text = if op_enabled {
+                "Выключить порт"
+            } else {
+                "Включить порт"
+            };
+            if ui.button(toggle_text).clicked() {
+                match self
+                    .network
+                    .set_operator_port_enabled(!op_enabled, fleetcontrol_shared::DEFAULT_OPERATION_ORIGIN)
+                {
+                    Ok(()) => {
+                        self.status_message = if !op_enabled {
+                            "Операторский порт включён".into()
+                        } else {
+                            "Операторский порт выключен".into()
+                        };
+                    }
+                    Err(error) => {
+                        self.status_message = format!("Не удалось переключить порт: {error}");
+                    }
+                }
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("Имя нового ключа:");
+            ui.add(
+                TextEdit::singleline(&mut self.new_operator_label)
+                    .desired_width(220.0)
+                    .hint_text("Например: Домашний ПК"),
+            );
+            if ui.button("Сгенерировать токен").clicked() {
+                match self
+                    .network
+                    .registry
+                    .create_operator(&self.new_operator_label)
+                {
+                    Ok((rec, token)) => {
+                        self.created_operator_token = Some((rec.label.clone(), token));
+                        self.new_operator_label.clear();
+                        self.network.emit_operators_changed();
+                        self.status_message = format!(
+                            "Создан ключ оператора «{}». Скопируйте токен сейчас — повторно он не показывается.",
+                            rec.label
+                        );
+                    }
+                    Err(error) => {
+                        self.status_message = format!("Не удалось создать ключ оператора: {error}");
+                    }
+                }
+            }
+        });
+        if let Some((label, token)) = self.created_operator_token.clone() {
+            ui.group(|ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "Новый токен для «{label}» (показывается ОДИН раз — скопируйте сейчас):"
+                    ))
+                    .color(Color32::YELLOW)
+                    .strong(),
+                );
+                ui.horizontal(|ui| {
+                    ui.monospace(&token);
+                    if ui.button("Копировать").clicked() {
+                        ui.ctx().copy_text(token.clone());
+                    }
+                    if ui.button("Скрыть").clicked() {
+                        self.created_operator_token = None;
+                    }
+                });
+            });
+        }
+        let operators = self.network.registry.list_operators();
+        if operators.is_empty() {
+            ui.label(RichText::new("Ключи операторов пока не созданы.").color(Color32::GRAY));
+        } else {
+            egui::Grid::new("operators_grid")
+                .striped(true)
+                .num_columns(5)
+                .show(ui, |ui| {
+                    ui.strong("Метка");
+                    ui.strong("Статус");
+                    ui.strong("Создан");
+                    ui.strong("Последний вход");
+                    ui.strong("Действия");
+                    ui.end_row();
+                    for op in &operators {
+                        let editing = self
+                            .operator_rename_editing
+                            .as_ref()
+                            .is_some_and(|(id, _)| id == &op.operator_id);
+                        if editing {
+                            let mut save = false;
+                            let mut cancel = false;
+                            if let Some((_, text)) = self.operator_rename_editing.as_mut() {
+                                let resp =
+                                    ui.add(TextEdit::singleline(text).desired_width(140.0));
+                                if resp.lost_focus() {
+                                    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                                        cancel = true;
+                                    } else {
+                                        save = true;
+                                    }
+                                }
+                                resp.request_focus();
+                            }
+                            if cancel {
+                                self.operator_rename_editing = None;
+                            } else if save {
+                                if let Some((id, text)) = self.operator_rename_editing.take() {
+                                    match self.network.registry.rename_operator(&id, text.trim()) {
+                                        Ok(()) => {
+                                            self.network.emit_operators_changed();
+                                            self.status_message = "Метка оператора обновлена".into();
+                                        }
+                                        Err(error) => {
+                                            self.status_message =
+                                                format!("Ошибка переименования: {error}");
+                                        }
+                                    }
+                                }
+                            }
+                        } else if ui
+                            .add(
+                                egui::Label::new(
+                                    RichText::new(format!("✎ {}", op.label))
+                                        .color(Color32::from_rgb(140, 200, 255)),
+                                )
+                                .sense(egui::Sense::click()),
+                            )
+                            .on_hover_text("Клик — переименовать метку оператора")
+                            .clicked()
+                        {
+                            self.operator_rename_editing =
+                                Some((op.operator_id.clone(), op.label.clone()));
+                        }
+                        if op.revoked {
+                            ui.label(RichText::new("отозван").color(Color32::RED));
+                        } else {
+                            ui.label(RichText::new("активен").color(Color32::GREEN));
+                        }
+                        ui.label(format_local_time(op.created_at, "%d.%m.%Y %H:%M"));
+                        ui.label(
+                            op.last_seen
+                                .map(|t| format_local_time(t, "%d.%m.%Y %H:%M:%S"))
+                                .unwrap_or_else(|| "—".into()),
+                        );
+                        if !op.revoked {
+                            if ui.small_button("Отозвать").clicked() {
+                                match self.network.registry.revoke_operator(&op.operator_id) {
+                                    Ok(()) => {
+                                        // Если отозван ключ текущего подключённого оператора — закрываем его сессию.
+                                        if let Ok(guard) = self.network.active_operator.lock() {
+                                            if let Some(active) = guard.as_ref() {
+                                                if active.operator_id == op.operator_id {
+                                                    let _ = active
+                                                        .close_tx
+                                                        .send(Some("key_revoked".into()));
+                                                }
+                                            }
+                                        }
+                                        self.network.emit_operators_changed();
+                                        self.status_message =
+                                            format!("Ключ оператора «{}» отозван", op.label);
+                                    }
+                                    Err(error) => {
+                                        self.status_message = format!("Ошибка отзыва: {error}");
+                                    }
+                                }
+                            }
+                        } else {
+                            ui.label("—");
+                        }
+                        ui.end_row();
+                    }
+                });
+        }
+        ui.separator();
         ui.label("Измените server.toml и перезапустите сервер для применения остальных настроек.");
+        });
     }
 }
 
@@ -1919,6 +2103,15 @@ fn operation_view(ui: &mut egui::Ui, entry: &OperationEntry) {
             ui.label(&entry.agent_id);
             ui.label(&entry.file_name);
             ui.label(RichText::new(entry.status.as_str()).color(color));
+            if !entry.origin.is_empty()
+                && entry.origin != fleetcontrol_shared::DEFAULT_OPERATION_ORIGIN
+            {
+                ui.label(
+                    RichText::new(format!("[{}]", entry.origin))
+                        .color(Color32::from_rgb(140, 200, 255))
+                        .small(),
+                );
+            }
             if let Some(code) = entry.exit_code {
                 ui.label(format!("exit {code}"));
             }

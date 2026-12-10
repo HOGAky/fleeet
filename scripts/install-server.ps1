@@ -62,6 +62,11 @@ max_concurrent_transfers = 20
 chunk_size_bytes = 1048576
 max_message_bytes = 8388608
 
+[operator]
+enabled = true
+bind_address = "0.0.0.0"
+port = 9002
+
 [files]
 storage_dir = "C:/ProgramData/FleetControl/server_files"
 max_file_size_mb = 2048
@@ -105,5 +110,6 @@ Write-Host "Скопируйте server-cert.pem на машины агенто�
 Write-Host "тогда pinning сертификата сервера будет активен с самого первого подключения (защита от MITM)."
 Write-Host "SHA-256 отпечаток сертификата отображается в консоли сервера и на вкладке «Настройки» GUI."
 Write-Host ""
-Write-Host "Откройте входящий TCP-порт 9000 в брандмауэре при необходимости:"
-Write-Host "New-NetFirewallRule -DisplayName 'FleetControl Server 9000' -Direction Inbound -Protocol TCP -LocalPort 9000 -Action Allow"
+Write-Host "Откройте входящие TCP-порты 9000 (агенты) и 9002 (оператор) в брандмауэре при необходимости:"
+Write-Host "New-NetFirewallRule -DisplayName 'FleetControl Server 9000' -Direction Inbound -Protocol TCP -LocalPort 9000 -Action Allow -Profile Domain,Private"
+Write-Host "New-NetFirewallRule -DisplayName 'FleetControl-Operator' -Direction Inbound -Protocol TCP -LocalPort 9002 -Action Allow -Profile Domain,Private"

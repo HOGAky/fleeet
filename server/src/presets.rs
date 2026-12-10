@@ -313,11 +313,18 @@ Get-Volume | Format-Table DriveLetter, FileSystemLabel, FileSystem -AutoSize | O
 /// Оборачивает PowerShell-скрипт в .bat через -EncodedCommand: устойчиво
 /// к кавычкам, переводам строк и кириллице (base64 от UTF-16LE).
 pub fn wrap_script(preset: &Preset) -> String {
-    match preset.shell {
-        Shell::Cmd => preset.script.to_string(),
-        Shell::PowerShell => {
-            let wide: Vec<u8> = preset
-                .script
+    let shell = match preset.shell {
+        Shell::Cmd => fleetcontrol_shared::PresetShell::Cmd,
+        Shell::PowerShell => fleetcontrol_shared::PresetShell::PowerShell,
+    };
+    wrap_custom_script(shell, preset.script)
+}
+
+pub fn wrap_custom_script(shell: fleetcontrol_shared::PresetShell, script: &str) -> String {
+    match shell {
+        fleetcontrol_shared::PresetShell::Cmd => script.to_string(),
+        fleetcontrol_shared::PresetShell::PowerShell => {
+            let wide: Vec<u8> = script
                 .encode_utf16()
                 .flat_map(|unit| unit.to_le_bytes())
                 .collect();
@@ -328,6 +335,24 @@ pub fn wrap_script(preset: &Preset) -> String {
             )
         }
     }
+}
+
+pub fn preset_infos() -> Vec<fleetcontrol_shared::PresetInfo> {
+    presets()
+        .into_iter()
+        .map(|preset| fleetcontrol_shared::PresetInfo {
+            id: preset.id.to_string(),
+            category: preset.category.to_string(),
+            name: preset.name.to_string(),
+            description: preset.description.to_string(),
+            shell: match preset.shell {
+                Shell::Cmd => fleetcontrol_shared::PresetShell::Cmd,
+                Shell::PowerShell => fleetcontrol_shared::PresetShell::PowerShell,
+            },
+            dangerous: preset.dangerous,
+            script: preset.script.to_string(),
+        })
+        .collect()
 }
 
 #[cfg(test)]

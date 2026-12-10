@@ -1,11 +1,15 @@
 use anyhow::{Context, Result};
 use chrono::Utc;
 use dashmap::DashMap;
-use fleetcontrol_shared::{Message, TaskStatus, PROTOCOL_VERSION};
+use fleetcontrol_shared::{
+    InstallerShareInfo, Message, OperatorEvent, TaskStatus, DEFAULT_OPERATION_ORIGIN,
+    PROTOCOL_VERSION,
+};
 use futures_util::StreamExt;
 use std::io::Write;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
@@ -16,12 +20,21 @@ use uuid::Uuid;
 
 use crate::config::ServerConfig;
 use crate::journal::Journal;
+use crate::opnet::{ActiveOperatorSession, OperatorBus};
 use crate::registry::{AgentRecord, AgentStatus, Registry};
-use crate::state::{AgentUi, ConsoleSessionUi, OperationEntry, SharedUi};
+use crate::state::{AgentUi, ConsoleSessionUi, OperationEntry, SharedUi, TransferProgress};
+
+pub struct InstallerShareHandle {
+    pub url: String,
+    pub shutdown: Arc<AtomicBool>,
+    pub started: std::time::Instant,
+}
 
 #[derive(Clone)]
 pub struct NetworkState {
     pub config: Arc<ServerConfig>,
+    pub config_path: PathBuf,
+    pub started_at: std::time::Instant,
     pub ui: SharedUi,
     pub journal: Journal,
     pub registry: Registry,
@@ -38,6 +51,14 @@ pub struct NetworkState {
     /// Читается один раз при старте из канонического data_dir; путь не вычисляется
     /// заново в разных местах (баг рассинхронизации сертификатов).
     pub cert_pem: Arc<Vec<u8>>,
+    pub operator_bus: OperatorBus,
+    pub operator_enabled: Arc<AtomicBool>,
+    pub operator_enabled_tx: watch::Sender<bool>,
+    pub active_operator: Arc<std::sync::Mutex<Option<ActiveOperatorSession>>>,
+    pub operator_uploads: Arc<DashMap<String, PathBuf>>,
+    pub scan_state: crate::discovery::SharedScan,
+    pub deploy_state: crate::deploy::SharedDeploy,
+    pub installer_share: Arc<std::sync::Mutex<Option<InstallerShareHandle>>>,
     registration_attempts: Arc<DashMap<String, (u32, std::time::Instant)>>,
     // Pending-ротации (agent_id -> хеш нового токена) хранятся в SQLite через
     // Registry: перезапуск сервера в середине ротации не теряет состояние.
@@ -52,8 +73,10 @@ pub struct AgentConnection {
 }
 
 impl NetworkState {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         config: Arc<ServerConfig>,
+        config_path: PathBuf,
         ui: SharedUi,
         journal: Journal,
         registry: Registry,
@@ -63,8 +86,12 @@ impl NetworkState {
     ) -> Self {
         let transfer_permits = Arc::new(Semaphore::new(config.server.max_concurrent_transfers));
         let install_key = Arc::new(std::sync::RwLock::new(config.security.install_key.clone()));
+        let operator_enabled_initial = config.operator.enabled;
+        let (operator_enabled_tx, _) = watch::channel(operator_enabled_initial);
         Self {
             config,
+            config_path,
+            started_at: std::time::Instant::now(),
             ui,
             journal,
             registry,
@@ -77,8 +104,255 @@ impl NetworkState {
             aborted_transfers: Arc::new(DashMap::new()),
             transfer_permits,
             install_key,
+            operator_bus: OperatorBus::new(),
+            operator_enabled: Arc::new(AtomicBool::new(operator_enabled_initial)),
+            operator_enabled_tx,
+            active_operator: Arc::new(std::sync::Mutex::new(None)),
+            operator_uploads: Arc::new(DashMap::new()),
+            scan_state: Default::default(),
+            deploy_state: Default::default(),
+            installer_share: Arc::new(std::sync::Mutex::new(None)),
             registration_attempts: Arc::new(DashMap::new()),
         }
+    }
+
+    pub fn emit_agent_upsert(&self, agent: AgentUi) {
+        let seq = self.operator_bus.next_seq();
+        self.operator_bus
+            .publish(OperatorEvent::AgentUpsert { seq, agent });
+    }
+
+    pub fn emit_agent_by_id(&self, agent_id: &str) {
+        if let Some(agent) = self
+            .ui
+            .read()
+            .ok()
+            .and_then(|ui| ui.agents.get(agent_id).cloned())
+        {
+            self.emit_agent_upsert(agent);
+        }
+    }
+
+    pub fn emit_agent_removed(&self, agent_id: &str) {
+        let seq = self.operator_bus.next_seq();
+        self.operator_bus.publish(OperatorEvent::AgentRemoved {
+            seq,
+            agent_id: agent_id.to_string(),
+        });
+    }
+
+    pub fn emit_transfer_update(&self, progress: TransferProgress) {
+        let seq = self.operator_bus.next_seq();
+        self.operator_bus
+            .publish(OperatorEvent::TransferUpdate { seq, progress });
+    }
+
+    pub fn emit_console_session_upsert(&self, session: &ConsoleSessionUi) {
+        let seq = self.operator_bus.next_seq();
+        self.operator_bus
+            .publish(OperatorEvent::ConsoleSessionUpsert {
+                seq,
+                session: session.to_state(),
+            });
+    }
+
+    pub fn emit_console_output(&self, session_id: &str, data: String) {
+        if data.is_empty() {
+            return;
+        }
+        let seq = self.operator_bus.next_seq();
+        self.operator_bus
+            .publish(OperatorEvent::ConsoleOutputAppended {
+                seq,
+                session_id: session_id.to_string(),
+                data,
+            });
+    }
+
+    pub fn emit_console_session_removed(&self, session_id: &str) {
+        let seq = self.operator_bus.next_seq();
+        self.operator_bus
+            .publish(OperatorEvent::ConsoleSessionRemoved {
+                seq,
+                session_id: session_id.to_string(),
+            });
+    }
+
+    pub fn emit_installer_share_changed(&self) {
+        let info = self.installer_share_info();
+        let seq = self.operator_bus.next_seq();
+        self.operator_bus
+            .publish(OperatorEvent::InstallerShareChanged {
+                seq,
+                active: info.active,
+                url: info.url,
+                expires_in_sec: info.expires_in_sec,
+            });
+    }
+
+    pub fn emit_scan_updated(&self) {
+        if let Ok(scan) = self.scan_state.lock() {
+            let seq = self.operator_bus.next_seq();
+            self.operator_bus.publish(OperatorEvent::ScanUpdated {
+                seq,
+                scan: scan.to_info(),
+            });
+        }
+    }
+
+    pub fn emit_deploy_updated(&self) {
+        if let Ok(deploy) = self.deploy_state.lock() {
+            let seq = self.operator_bus.next_seq();
+            self.operator_bus.publish(OperatorEvent::DeployUpdated {
+                seq,
+                deploy: deploy.to_info(),
+            });
+        }
+    }
+
+    pub fn emit_operators_changed(&self) {
+        let operators = crate::opnet::operator_key_infos(self, None);
+        let seq = self.operator_bus.next_seq();
+        self.operator_bus
+            .publish(OperatorEvent::OperatorsChanged { seq, operators });
+    }
+
+    pub fn emit_server_config_changed(&self) {
+        let install_key = self
+            .install_key
+            .read()
+            .map(|k| k.clone())
+            .unwrap_or_default();
+        let seq = self.operator_bus.next_seq();
+        self.operator_bus
+            .publish(OperatorEvent::ServerConfigChanged {
+                seq,
+                operator_enabled: self.operator_enabled.load(Ordering::Relaxed),
+                install_key,
+            });
+    }
+
+    pub fn installer_share_info(&self) -> InstallerShareInfo {
+        let mut expired = false;
+        let info = if let Ok(mut guard) = self.installer_share.lock() {
+            if let Some(share) = guard.as_ref() {
+                if share.started.elapsed() >= std::time::Duration::from_secs(15 * 60) {
+                    share.shutdown.store(true, Ordering::Relaxed);
+                    expired = true;
+                    *guard = None;
+                    InstallerShareInfo::default()
+                } else {
+                    let remaining = std::time::Duration::from_secs(15 * 60)
+                        .saturating_sub(share.started.elapsed())
+                        .as_secs();
+                    InstallerShareInfo {
+                        active: true,
+                        url: Some(share.url.clone()),
+                        expires_in_sec: remaining,
+                    }
+                }
+            } else {
+                InstallerShareInfo::default()
+            }
+        } else {
+            InstallerShareInfo::default()
+        };
+        if expired {
+            crate::setup::remove_firewall_rule("FleetControl Installer");
+        }
+        info
+    }
+
+    pub fn start_installer_share(&self) -> Result<String> {
+        let ip = crate::discovery::primary_ipv4()
+            .context("Не удалось определить локальный IP сервера")?;
+        if crate::setup::agent_binary_bytes().is_none() {
+            anyhow::bail!("agent.exe не найден: положите его рядом с server.exe");
+        }
+        if self.cert_pem.is_empty() {
+            anyhow::bail!("Сертификат сервера ещё не создан");
+        }
+        self.stop_installer_share();
+        let port = if self.config.server.port == u16::MAX {
+            self.config.server.port - 1
+        } else {
+            self.config.server.port + 1
+        };
+        let token = Uuid::new_v4().simple().to_string();
+        let share = crate::installer::InstallerShare {
+            server_address: format!("{}:{}", ip, self.config.server.port),
+            install_key: self.install_key.clone(),
+            cert_pem: self.cert_pem.clone(),
+        };
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let bound_port =
+            crate::http::spawn_installer_http(port, share, token.clone(), shutdown.clone())
+                .map_err(|error| anyhow::anyhow!("Не удалось запустить раздачу: {error}"))?;
+        crate::setup::ensure_firewall_rule("FleetControl Installer", bound_port);
+        let watchdog_flag = shutdown.clone();
+        let watchdog_state = self.clone();
+        std::thread::Builder::new()
+            .name("installer-share-watchdog".into())
+            .spawn(move || {
+                std::thread::sleep(std::time::Duration::from_secs(15 * 60));
+                watchdog_flag.store(true, Ordering::Relaxed);
+                let _ = watchdog_state.installer_share_info();
+                watchdog_state.emit_installer_share_changed();
+            })
+            .ok();
+        let url = format!("http://{}:{}/{}", ip, bound_port, token);
+        if let Ok(mut guard) = self.installer_share.lock() {
+            *guard = Some(InstallerShareHandle {
+                url: url.clone(),
+                shutdown,
+                started: std::time::Instant::now(),
+            });
+        }
+        self.emit_installer_share_changed();
+        Ok(url)
+    }
+
+    pub fn stop_installer_share(&self) {
+        let stopped = if let Ok(mut guard) = self.installer_share.lock() {
+            if let Some(share) = guard.take() {
+                share.shutdown.store(true, Ordering::Relaxed);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if stopped {
+            crate::setup::remove_firewall_rule("FleetControl Installer");
+            self.emit_installer_share_changed();
+        }
+    }
+
+    pub fn set_operator_port_enabled(&self, enabled: bool, origin: &str) -> Result<()> {
+        crate::config::update_operator_enabled(&self.config_path, enabled)?;
+        self.operator_enabled.store(enabled, Ordering::Relaxed);
+        let _ = self.operator_enabled_tx.send(enabled);
+        self.emit_server_config_changed();
+        self.record_operation(OperationEntry {
+            timestamp: Utc::now(),
+            operation_type: "operator_port_toggle".into(),
+            agent_id: "server".into(),
+            task_id: format!("op-port-{}", Uuid::new_v4()),
+            file_name: String::new(),
+            status: TaskStatus::Completed,
+            exit_code: None,
+            stdout: String::new(),
+            stderr: String::new(),
+            error: None,
+            details: if enabled {
+                format!("Операторский порт {} включён", self.config.operator.port)
+            } else {
+                format!("Операторский порт {} отключён", self.config.operator.port)
+            },
+            origin: origin.to_string(),
+        });
+        Ok(())
     }
 
     pub fn is_online(&self, agent_id: &str) -> bool {
@@ -109,15 +383,27 @@ impl NetworkState {
         Ok(())
     }
 
-    pub fn record_operation(&self, entry: OperationEntry) {
+    pub fn record_operation(&self, mut entry: OperationEntry) {
+        if entry.origin.is_empty() {
+            entry.origin = DEFAULT_OPERATION_ORIGIN.to_string();
+        }
         if let Err(error) = self.journal.insert(&entry) {
             tracing::error!(%error, "failed to write operation journal");
         }
+        let mut bus_entry = entry.clone();
+        crate::state::cap_stream_in_memory(&mut bus_entry.stdout);
+        crate::state::cap_stream_in_memory(&mut bus_entry.stderr);
         if let Ok(mut ui) = self.ui.write() {
             ui.push_operation(entry);
         }
+        let seq = self.operator_bus.next_seq();
+        self.operator_bus.publish(OperatorEvent::OperationAdded {
+            seq,
+            entry: bus_entry,
+        });
     }
 
+    #[allow(dead_code)]
     pub fn mark_operation_queued(
         &self,
         operation_type: &str,
@@ -125,6 +411,25 @@ impl NetworkState {
         task_id: &str,
         file_name: &str,
         details: String,
+    ) {
+        self.mark_operation_queued_with_origin(
+            operation_type,
+            agent_id,
+            task_id,
+            file_name,
+            details,
+            DEFAULT_OPERATION_ORIGIN,
+        );
+    }
+
+    pub fn mark_operation_queued_with_origin(
+        &self,
+        operation_type: &str,
+        agent_id: &str,
+        task_id: &str,
+        file_name: &str,
+        details: String,
+        origin: &str,
     ) {
         self.record_operation(OperationEntry {
             timestamp: Utc::now(),
@@ -138,11 +443,20 @@ impl NetworkState {
             stderr: String::new(),
             error: None,
             details,
+            origin: origin.to_string(),
         });
-        if let Ok(mut ui) = self.ui.write() {
+        let updated_agent = if let Ok(mut ui) = self.ui.write() {
             if let Some(agent) = ui.agents.get_mut(agent_id) {
                 agent.active_task = Some(task_id.to_string());
+                Some(agent.clone())
+            } else {
+                None
             }
+        } else {
+            None
+        };
+        if let Some(agent) = updated_agent {
+            self.emit_agent_upsert(agent);
         }
     }
 
@@ -175,26 +489,42 @@ impl NetworkState {
         ) {
             tracing::error!(%error, %task_id, "failed to update operation journal");
         }
-        if let Ok(mut ui) = self.ui.write() {
+        let (updated_op, updated_agent) = if let Ok(mut ui) = self.ui.write() {
             let mut stdout = stdout;
             let mut stderr = stderr;
             // В памяти UI храним только часть вывода; полный уже записан в журнал выше.
             crate::state::cap_stream_in_memory(&mut stdout);
             crate::state::cap_stream_in_memory(&mut stderr);
+            let mut op_snapshot = None;
             ui.update_operation(agent_id, task_id, |entry| {
                 entry.status = status;
                 entry.exit_code = exit_code;
                 entry.stdout = stdout;
                 entry.stderr = stderr;
                 entry.error = error.clone();
+                op_snapshot = Some(entry.clone());
             });
-            if let Some(agent) = ui.agents.get_mut(agent_id) {
+            let agent_snapshot = if let Some(agent) = ui.agents.get_mut(agent_id) {
                 if agent.active_task.as_deref() == Some(task_id) {
                     agent.active_task = None;
                 }
                 agent.last_result = Some(status.as_str().to_string());
                 agent.last_activity = Some(Utc::now());
-            }
+                Some(agent.clone())
+            } else {
+                None
+            };
+            (op_snapshot, agent_snapshot)
+        } else {
+            (None, None)
+        };
+        if let Some(entry) = updated_op {
+            let seq = self.operator_bus.next_seq();
+            self.operator_bus
+                .publish(OperatorEvent::OperationUpdated { seq, entry });
+        }
+        if let Some(agent) = updated_agent {
+            self.emit_agent_upsert(agent);
         }
     }
 }
@@ -204,9 +534,25 @@ pub async fn run_server(state: NetworkState) -> Result<()> {
         "{}:{}",
         state.config.server.bind_address, state.config.server.port
     );
-    let listener = TcpListener::bind(&bind)
-        .await
-        .with_context(|| format!("bind {}", bind))?;
+    // При перезапуске сервера (в т.ч. оператором) новый процесс может стартовать
+    // до того, как предыдущий полностью освободил порт: даём порту освободиться,
+    // повторяя бинд до 15 секунд вместо немедленного падения.
+    let listener = {
+        let mut attempts = 0u32;
+        loop {
+            match TcpListener::bind(&bind).await {
+                Ok(listener) => break listener,
+                Err(error) => {
+                    attempts += 1;
+                    if attempts >= 30 {
+                        anyhow::bail!("bind {bind}: {error}");
+                    }
+                    tracing::warn!(%bind, %error, attempt = attempts, "bind failed, retrying");
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                }
+            }
+        }
+    };
     tracing::info!(%bind, "FleetControl server listening");
     if let Ok(mut ui) = state.ui.write() {
         ui.server_running = true;
@@ -431,6 +777,7 @@ where
                 } else {
                     format!("Новый ПК {hostname} зарегистрирован")
                 },
+                origin: DEFAULT_OPERATION_ORIGIN.into(),
             });
             if let Err(error) = state.registry.touch(
                 &agent_id,
@@ -469,6 +816,7 @@ where
                     },
                 );
             }
+            state.emit_agent_by_id(&agent_id);
             tracing::info!(%agent_id, %hostname, %peer, ?status, "agent enrolled via install key");
             let _ = token;
             // Соединение закрывается всегда: агент сохраняет выданный токен и переподключается.
@@ -500,6 +848,7 @@ where
                 stderr: String::new(),
                 error: Some(reason.clone()),
                 details: format!("Подключение {} отклонено: {}", hostname, reason),
+                origin: DEFAULT_OPERATION_ORIGIN.into(),
             });
             anyhow::bail!(reason);
         }
@@ -615,6 +964,7 @@ where
             },
         );
     }
+    state.emit_agent_by_id(&agent_id);
     state.record_operation(OperationEntry {
         timestamp: now,
         operation_type: "register".into(),
@@ -627,6 +977,7 @@ where
         stderr: String::new(),
         error: None,
         details: format!("Агент {} подключён с {}", hostname, peer),
+        origin: DEFAULT_OPERATION_ORIGIN.into(),
     });
     tracing::info!(%agent_id, %hostname, %peer, "agent registered");
 
@@ -684,11 +1035,19 @@ async fn send_encoded(sender: &mpsc::Sender<String>, message: &Message) {
 }
 
 fn touch_agent(state: &NetworkState, agent_id: &str) {
-    if let Ok(mut ui) = state.ui.write() {
+    let updated = if let Ok(mut ui) = state.ui.write() {
         if let Some(agent) = ui.agents.get_mut(agent_id) {
             agent.last_activity = Some(Utc::now());
             agent.online = true;
+            Some(agent.clone())
+        } else {
+            None
         }
+    } else {
+        None
+    };
+    if let Some(agent) = updated {
+        state.emit_agent_upsert(agent);
     }
 }
 
@@ -704,12 +1063,14 @@ fn cleanup_connection(state: &NetworkState, agent_id: &str, connection_id: &str)
     if should_remove {
         let now = Utc::now();
         let mut pending_tasks = Vec::new();
-        let mut closed_sessions = Vec::new();
+        let mut closed_sessions: Vec<ConsoleSessionUi> = Vec::new();
+        let mut updated_agent = None;
         if let Ok(mut ui) = state.ui.write() {
             if let Some(agent) = ui.agents.get_mut(agent_id) {
                 agent.online = false;
                 agent.active_task = None;
                 agent.last_activity = Some(now);
+                updated_agent = Some(agent.clone());
             }
             pending_tasks = ui
                 .operations
@@ -725,10 +1086,13 @@ fn cleanup_connection(state: &NetworkState, agent_id: &str, connection_id: &str)
                     session.active = false;
                     session
                         .output
-                        .push_str("\r\n[агент отключён, сессия завершена]\r\n");
-                    closed_sessions.push(session.session_id.clone());
+                        .push_str("\n[агент отключён, сессия завершена]\n");
+                    closed_sessions.push(session.clone());
                 }
             }
+        }
+        if let Some(agent) = updated_agent {
+            state.emit_agent_upsert(agent);
         }
         for task_id in pending_tasks {
             state.finish_operation(
@@ -740,16 +1104,29 @@ fn cleanup_connection(state: &NetworkState, agent_id: &str, connection_id: &str)
                 String::new(),
                 Some("Агент отключился до получения результата".into()),
             );
-            if let Ok(mut ui) = state.ui.write() {
+            let updated_progress = if let Ok(mut ui) = state.ui.write() {
                 if let Some(progress) = ui.transfer_progress.get_mut(&task_id) {
                     progress.status = "агент отключён".into();
                     progress.retryable = true;
                     progress.finished_at = Some(Utc::now());
+                    Some(progress.clone())
+                } else {
+                    None
                 }
+            } else {
+                None
+            };
+            if let Some(progress) = updated_progress {
+                state.emit_transfer_update(progress);
             }
         }
-        for session_id in closed_sessions {
-            state.console_sessions.remove(&session_id);
+        for session in closed_sessions {
+            state.console_sessions.remove(&session.session_id);
+            state.emit_console_output(
+                &session.session_id,
+                "\n[агент отключён, сессия завершена]\n".into(),
+            );
+            state.emit_console_session_upsert(&session);
         }
         tracing::info!(%agent_id, "agent disconnected");
     } else {
@@ -824,7 +1201,7 @@ async fn handle_agent_message(state: &NetworkState, agent_id: &str, message: Mes
                 stderr,
                 final_error,
             );
-            if let Ok(mut ui) = state.ui.write() {
+            let updated_progress = if let Ok(mut ui) = state.ui.write() {
                 if let Some(progress) = ui.transfer_progress.get_mut(&transfer_id) {
                     progress.status = match status {
                         TaskStatus::Completed => match action_status {
@@ -838,7 +1215,15 @@ async fn handle_agent_message(state: &NetworkState, agent_id: &str, message: Mes
                     }
                     progress.retryable = status != TaskStatus::Completed;
                     progress.finished_at = Some(Utc::now());
+                    Some(progress.clone())
+                } else {
+                    None
                 }
+            } else {
+                None
+            };
+            if let Some(progress) = updated_progress {
+                state.emit_transfer_update(progress);
             }
         }
         Message::ConsoleOpened {
@@ -859,15 +1244,27 @@ async fn handle_agent_message(state: &NetworkState, agent_id: &str, message: Mes
                 String::new(),
                 error.clone(),
             );
-            if let Ok(mut ui) = state.ui.write() {
+            let mut appended_err = None;
+            let updated_session = if let Ok(mut ui) = state.ui.write() {
                 if let Some(session) = ui.console_sessions.get_mut(&session_id) {
                     session.active = ok;
                     if let Some(error) = error {
-                        session
-                            .output
-                            .push_str(&format!("\r\n[ошибка открытия консоли: {error}]\r\n"));
+                        let line = format!("\n[ошибка открытия консоли: {error}]\n");
+                        session.output.push_str(&line);
+                        appended_err = Some(line);
                     }
+                    Some(session.clone())
+                } else {
+                    None
                 }
+            } else {
+                None
+            };
+            if let Some(line) = appended_err {
+                state.emit_console_output(&session_id, line);
+            }
+            if let Some(session) = updated_session {
+                state.emit_console_session_upsert(&session);
             }
             if !ok {
                 state.console_sessions.remove(&session_id);
@@ -890,8 +1287,13 @@ async fn handle_agent_message(state: &NetworkState, agent_id: &str, message: Mes
                 return;
             }
             append_console_log(state, &session_id, &data);
-            if let Ok(mut ui) = state.ui.write() {
-                ui.append_console_output(&session_id, &data);
+            let normalized = if let Ok(mut ui) = state.ui.write() {
+                ui.append_console_output(&session_id, &data)
+            } else {
+                None
+            };
+            if let Some(chunk) = normalized {
+                state.emit_console_output(&session_id, chunk);
             }
         }
         Message::ConsoleClosed { session_id, reason } => {
@@ -924,13 +1326,21 @@ async fn handle_agent_message(state: &NetworkState, agent_id: &str, message: Mes
                     Some(reason.clone())
                 },
             );
-            if let Ok(mut ui) = state.ui.write() {
+            let close_line = format!("\n[сессия закрыта: {reason}]\n");
+            let updated_session = if let Ok(mut ui) = state.ui.write() {
                 if let Some(session) = ui.console_sessions.get_mut(&session_id) {
                     session.active = false;
-                    session
-                        .output
-                        .push_str(&format!("\r\n[сессия закрыта: {reason}]\r\n"));
+                    session.output.push_str(&close_line);
+                    Some(session.clone())
+                } else {
+                    None
                 }
+            } else {
+                None
+            };
+            state.emit_console_output(&session_id, close_line);
+            if let Some(session) = updated_session {
+                state.emit_console_session_upsert(&session);
             }
             state.console_sessions.remove(&session_id);
         }
@@ -961,6 +1371,7 @@ async fn handle_agent_message(state: &NetworkState, agent_id: &str, message: Mes
                     details: format!(
                         "ПК {agent_id} не смог сохранить новый токен; старый токен сохраняет действие"
                     ),
+                    origin: DEFAULT_OPERATION_ORIGIN.into(),
                 });
             }
         }
@@ -974,6 +1385,15 @@ async fn handle_agent_message(state: &NetworkState, agent_id: &str, message: Mes
 }
 
 pub async fn open_console(state: NetworkState, agent_id: String, shell: String) -> Result<String> {
+    open_console_with_origin(state, agent_id, shell, DEFAULT_OPERATION_ORIGIN).await
+}
+
+pub async fn open_console_with_origin(
+    state: NetworkState,
+    agent_id: String,
+    shell: String,
+    origin: &str,
+) -> Result<String> {
     if !state.config.console.enabled {
         anyhow::bail!("Удалённая консоль отключена в настройках сервера");
     }
@@ -984,19 +1404,19 @@ pub async fn open_console(state: NetworkState, agent_id: String, shell: String) 
     state
         .console_sessions
         .insert(session_id.clone(), agent_id.clone());
+    let session_ui = ConsoleSessionUi {
+        session_id: session_id.clone(),
+        agent_id: agent_id.clone(),
+        shell: shell.clone(),
+        active: false,
+        output: String::new(),
+        opened_at: Utc::now(),
+    };
     if let Ok(mut ui) = state.ui.write() {
-        ui.console_sessions.insert(
-            session_id.clone(),
-            ConsoleSessionUi {
-                session_id: session_id.clone(),
-                agent_id: agent_id.clone(),
-                shell: shell.clone(),
-                active: false,
-                output: String::new(),
-                opened_at: Utc::now(),
-            },
-        );
+        ui.console_sessions
+            .insert(session_id.clone(), session_ui.clone());
     }
+    state.emit_console_session_upsert(&session_ui);
     state.record_operation(OperationEntry {
         timestamp: Utc::now(),
         operation_type: "console_open".into(),
@@ -1009,6 +1429,7 @@ pub async fn open_console(state: NetworkState, agent_id: String, shell: String) 
         stderr: String::new(),
         error: None,
         details: format!("Открытие удалённой консоли {shell}"),
+        origin: origin.to_string(),
     });
     if let Err(error) = state
         .send_message(
@@ -1033,13 +1454,21 @@ pub async fn open_console(state: NetworkState, agent_id: String, shell: String) 
             String::new(),
             Some(format!("Не удалось отправить команду открытия: {error}")),
         );
-        if let Ok(mut ui) = state.ui.write() {
+        let err_line = format!("\n[не удалось отправить команду открытия: {error}]\n");
+        let updated = if let Ok(mut ui) = state.ui.write() {
             if let Some(session) = ui.console_sessions.get_mut(&session_id) {
                 session.active = false;
-                session.output.push_str(&format!(
-                    "\r\n[не удалось отправить команду открытия: {error}]\r\n"
-                ));
+                session.output.push_str(&err_line);
+                Some(session.clone())
+            } else {
+                None
             }
+        } else {
+            None
+        };
+        state.emit_console_output(&session_id, err_line);
+        if let Some(session) = updated {
+            state.emit_console_session_upsert(&session);
         }
         return Err(error);
     }
@@ -1084,10 +1513,18 @@ pub async fn close_console(state: &NetworkState, session_id: &str) -> Result<()>
             )
             .await?;
     }
-    if let Ok(mut ui) = state.ui.write() {
+    let updated = if let Ok(mut ui) = state.ui.write() {
         if let Some(session) = ui.console_sessions.get_mut(session_id) {
             session.active = false;
+            Some(session.clone())
+        } else {
+            None
         }
+    } else {
+        None
+    };
+    if let Some(session) = updated {
+        state.emit_console_session_upsert(&session);
     }
     Ok(())
 }
@@ -1109,10 +1546,18 @@ pub async fn cancel_file_transfer(
             },
         )
         .await?;
-    if let Ok(mut ui) = state.ui.write() {
+    let updated = if let Ok(mut ui) = state.ui.write() {
         if let Some(progress) = ui.transfer_progress.get_mut(transfer_id) {
             progress.status = "отмена запрошена".into();
+            Some(progress.clone())
+        } else {
+            None
         }
+    } else {
+        None
+    };
+    if let Some(progress) = updated {
+        state.emit_transfer_update(progress);
     }
     Ok(())
 }
@@ -1440,6 +1885,10 @@ fn authenticate(
 
 /// Подтвердить ожидающий ПК: переводит статус Pending -> Active.
 pub fn approve_agent(state: &NetworkState, agent_id: &str) {
+    approve_agent_with_origin(state, agent_id, DEFAULT_OPERATION_ORIGIN);
+}
+
+pub fn approve_agent_with_origin(state: &NetworkState, agent_id: &str, origin: &str) {
     if let Err(error) = state.registry.set_status(agent_id, AgentStatus::Active) {
         tracing::error!(%error, %agent_id, "failed to persist agent approval");
     }
@@ -1448,6 +1897,7 @@ pub fn approve_agent(state: &NetworkState, agent_id: &str) {
             agent.status = AgentStatus::Active;
         }
     }
+    state.emit_agent_by_id(agent_id);
     state.record_operation(OperationEntry {
         timestamp: Utc::now(),
         operation_type: "approve".into(),
@@ -1460,16 +1910,25 @@ pub fn approve_agent(state: &NetworkState, agent_id: &str) {
         stderr: String::new(),
         error: None,
         details: format!("ПК {agent_id} подтверждён администратором"),
+        origin: origin.to_string(),
     });
 }
 
 /// Отклонить заявку: статус -> Revoked, соединение закрывается.
 pub fn reject_agent(state: &NetworkState, agent_id: &str) {
-    revoke_agent(state, agent_id, "заявка отклонена администратором");
+    reject_agent_with_origin(state, agent_id, DEFAULT_OPERATION_ORIGIN);
+}
+
+pub fn reject_agent_with_origin(state: &NetworkState, agent_id: &str, origin: &str) {
+    revoke_agent_with_origin(state, agent_id, "заявка отклонена администратором", origin);
 }
 
 /// Отозвать токен агента: статус -> Revoked, активное соединение разрывается.
 pub fn revoke_agent(state: &NetworkState, agent_id: &str, reason: &str) {
+    revoke_agent_with_origin(state, agent_id, reason, DEFAULT_OPERATION_ORIGIN);
+}
+
+pub fn revoke_agent_with_origin(state: &NetworkState, agent_id: &str, reason: &str, origin: &str) {
     if let Err(error) = state.registry.set_status(agent_id, AgentStatus::Revoked) {
         tracing::error!(%error, %agent_id, "failed to persist agent revocation");
     }
@@ -1482,6 +1941,7 @@ pub fn revoke_agent(state: &NetworkState, agent_id: &str, reason: &str) {
             agent.online = false;
         }
     }
+    state.emit_agent_by_id(agent_id);
     state.record_operation(OperationEntry {
         timestamp: Utc::now(),
         operation_type: "revoke".into(),
@@ -1494,11 +1954,16 @@ pub fn revoke_agent(state: &NetworkState, agent_id: &str, reason: &str) {
         stderr: String::new(),
         error: None,
         details: format!("Токен ПК {agent_id} отозван: {reason}"),
+        origin: origin.to_string(),
     });
 }
 
 /// Заблокировать агента временно.
 pub fn block_agent(state: &NetworkState, agent_id: &str) {
+    block_agent_with_origin(state, agent_id, DEFAULT_OPERATION_ORIGIN);
+}
+
+pub fn block_agent_with_origin(state: &NetworkState, agent_id: &str, origin: &str) {
     if let Err(error) = state.registry.set_status(agent_id, AgentStatus::Blocked) {
         tracing::error!(%error, %agent_id, "failed to persist agent block");
     }
@@ -1511,6 +1976,7 @@ pub fn block_agent(state: &NetworkState, agent_id: &str) {
             agent.online = false;
         }
     }
+    state.emit_agent_by_id(agent_id);
     state.record_operation(OperationEntry {
         timestamp: Utc::now(),
         operation_type: "block".into(),
@@ -1523,10 +1989,15 @@ pub fn block_agent(state: &NetworkState, agent_id: &str) {
         stderr: String::new(),
         error: None,
         details: format!("ПК {agent_id} заблокирован"),
+        origin: origin.to_string(),
     });
 }
 
 pub fn unblock_agent(state: &NetworkState, agent_id: &str) {
+    unblock_agent_with_origin(state, agent_id, DEFAULT_OPERATION_ORIGIN);
+}
+
+pub fn unblock_agent_with_origin(state: &NetworkState, agent_id: &str, origin: &str) {
     if let Err(error) = state.registry.set_status(agent_id, AgentStatus::Active) {
         tracing::error!(%error, %agent_id, "failed to persist agent unblock");
     }
@@ -1535,6 +2006,7 @@ pub fn unblock_agent(state: &NetworkState, agent_id: &str) {
             agent.status = AgentStatus::Active;
         }
     }
+    state.emit_agent_by_id(agent_id);
     state.record_operation(OperationEntry {
         timestamp: Utc::now(),
         operation_type: "unblock".into(),
@@ -1547,6 +2019,7 @@ pub fn unblock_agent(state: &NetworkState, agent_id: &str) {
         stderr: String::new(),
         error: None,
         details: format!("ПК {agent_id} разблокирован"),
+        origin: origin.to_string(),
     });
 }
 
@@ -1568,6 +2041,7 @@ fn finalize_rotation(state: &NetworkState, agent_id: &str, new_hash: &str) {
             stderr: String::new(),
             error: Some(format!("{error:#}")),
             details: format!("Ошибка записи реестра при ротации токена ПК {agent_id}"),
+            origin: DEFAULT_OPERATION_ORIGIN.into(),
         });
         return;
     }
@@ -1584,6 +2058,7 @@ fn finalize_rotation(state: &NetworkState, agent_id: &str, new_hash: &str) {
         stderr: String::new(),
         error: None,
         details: format!("Ротация токена ПК {agent_id} подтверждена агентом"),
+        origin: DEFAULT_OPERATION_ORIGIN.into(),
     });
 }
 
@@ -1592,6 +2067,14 @@ fn finalize_rotation(state: &NetworkState, agent_id: &str, new_hash: &str) {
 /// что записал токен на диск. Пока ротация pending, принимаются оба токена.
 /// Если агент офлайн — токен инвалидируется, и ПК должен пройти enrollment заново по install key.
 pub async fn rotate_agent_token(state: &NetworkState, agent_id: &str) -> Result<()> {
+    rotate_agent_token_with_origin(state, agent_id, DEFAULT_OPERATION_ORIGIN).await
+}
+
+pub async fn rotate_agent_token_with_origin(
+    state: &NetworkState,
+    agent_id: &str,
+    origin: &str,
+) -> Result<()> {
     let new_token = fleetcontrol_shared::generate_agent_token();
     let new_hash = fleetcontrol_shared::sha256_hex(&new_token);
     if state.is_online(agent_id) {
@@ -1634,6 +2117,7 @@ pub async fn rotate_agent_token(state: &NetworkState, agent_id: &str) -> Result<
             stderr: String::new(),
             error: None,
             details: format!("Новый токен отправлен ПК {agent_id}; ожидание подтверждения агента"),
+            origin: origin.to_string(),
         });
     } else {
         // Агент офлайн: новый токен доставить невозможно. Это операция ОТЗЫВА:
@@ -1655,6 +2139,7 @@ pub async fn rotate_agent_token(state: &NetworkState, agent_id: &str) -> Result<
                 agent.status = AgentStatus::Pending;
             }
         }
+        state.emit_agent_by_id(agent_id);
         state.record_operation(OperationEntry {
             timestamp: Utc::now(),
             operation_type: "rotate_token".into(),
@@ -1669,6 +2154,7 @@ pub async fn rotate_agent_token(state: &NetworkState, agent_id: &str) -> Result<
             details: format!(
                 "Токен ПК {agent_id} инвалидирован (агент офлайн); ПК переведён в ожидающие — потребуется повторный enrollment по install key и подтверждение"
             ),
+            origin: origin.to_string(),
         });
     }
     Ok(())
@@ -1678,12 +2164,22 @@ pub async fn rotate_agent_token(state: &NetworkState, agent_id: &str) -> Result<
 /// Сохраняет пользовательскую метку ПК: в реестр (SQLite) и в живое состояние UI.
 /// Метка хранится только на сервере — агент о ней не знает, протокол не меняется.
 pub fn set_display_name(state: &NetworkState, agent_id: &str, display_name: &str) -> Result<()> {
+    set_display_name_with_origin(state, agent_id, display_name, DEFAULT_OPERATION_ORIGIN)
+}
+
+pub fn set_display_name_with_origin(
+    state: &NetworkState,
+    agent_id: &str,
+    display_name: &str,
+    origin: &str,
+) -> Result<()> {
     state.registry.set_display_name(agent_id, display_name)?;
     if let Ok(mut ui) = state.ui.write() {
         if let Some(agent) = ui.agents.get_mut(agent_id) {
             agent.display_name = display_name.trim().chars().take(64).collect();
         }
     }
+    state.emit_agent_by_id(agent_id);
     state.record_operation(OperationEntry {
         timestamp: Utc::now(),
         operation_type: "rename".into(),
@@ -1700,11 +2196,16 @@ pub fn set_display_name(state: &NetworkState, agent_id: &str, display_name: &str
         } else {
             format!("ПК подписан как «{}»", display_name.trim())
         },
+        origin: origin.to_string(),
     });
     Ok(())
 }
 
 pub fn remove_agent(state: &NetworkState, agent_id: &str) {
+    remove_agent_with_origin(state, agent_id, DEFAULT_OPERATION_ORIGIN);
+}
+
+pub fn remove_agent_with_origin(state: &NetworkState, agent_id: &str, origin: &str) {
     if let Some(connection) = state.agents.get(agent_id) {
         let _ = connection.close.send(true);
     }
@@ -1714,6 +2215,7 @@ pub fn remove_agent(state: &NetworkState, agent_id: &str) {
     if let Ok(mut ui) = state.ui.write() {
         ui.agents.remove(agent_id);
     }
+    state.emit_agent_removed(agent_id);
     state.record_operation(OperationEntry {
         timestamp: Utc::now(),
         operation_type: "remove".into(),
@@ -1726,11 +2228,16 @@ pub fn remove_agent(state: &NetworkState, agent_id: &str) {
         stderr: String::new(),
         error: None,
         details: format!("ПК {agent_id} удалён из реестра"),
+        origin: origin.to_string(),
     });
 }
 
 /// Wake-on-LAN: отправить magic packet выключенному ПК.
 pub fn wake_agent(state: &NetworkState, agent_id: &str) -> Result<()> {
+    wake_agent_with_origin(state, agent_id, DEFAULT_OPERATION_ORIGIN)
+}
+
+pub fn wake_agent_with_origin(state: &NetworkState, agent_id: &str, origin: &str) -> Result<()> {
     if !state.config.wol.enabled {
         anyhow::bail!("Wake-on-LAN отключён в настройках сервера");
     }
@@ -1752,6 +2259,7 @@ pub fn wake_agent(state: &NetworkState, agent_id: &str) -> Result<()> {
             agent.waking_since = Some(Utc::now());
         }
     }
+    state.emit_agent_by_id(agent_id);
     state.record_operation(OperationEntry {
         timestamp: Utc::now(),
         operation_type: "wake_on_lan".into(),
@@ -1764,6 +2272,7 @@ pub fn wake_agent(state: &NetworkState, agent_id: &str) -> Result<()> {
         stderr: String::new(),
         error: None,
         details: format!("Отправлен magic packet на {mac}"),
+        origin: origin.to_string(),
     });
     tracing::info!(%agent_id, %mac, "wake-on-lan magic packet sent");
     Ok(())

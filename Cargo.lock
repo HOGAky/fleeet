@@ -1391,6 +1391,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "fleetcontrol-operator"
+version = "1.0.0"
+dependencies = [
+ "anyhow",
+ "base64",
+ "chrono",
+ "clap",
+ "eframe",
+ "fleetcontrol-shared",
+ "futures-util",
+ "hex",
+ "rfd",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "tokio-rustls",
+ "tokio-util",
+ "toml",
+ "tracing",
+ "tracing-appender",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
 name = "fleetcontrol-server"
 version = "1.0.0"
 dependencies = [
@@ -1429,14 +1456,20 @@ dependencies = [
 name = "fleetcontrol-shared"
 version = "1.0.0"
 dependencies = [
+ "anyhow",
+ "base64",
  "chrono",
  "hex",
  "rand 0.8.8",
+ "rustls",
+ "rustls-pemfile",
+ "rustls-webpki",
  "serde",
  "serde_json",
  "sha2",
  "subtle",
  "thiserror 1.0.69",
+ "tracing",
  "uuid",
 ]
 

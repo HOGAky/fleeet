@@ -1,9 +1,12 @@
 use anyhow::{Context, Result};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use chrono::Utc;
-use fleetcontrol_shared::{AfterAction, Message, RunBatAction, TaskStatus};
+use fleetcontrol_shared::{
+    AfterAction, Message, OperatorEvent, RunBatAction, TaskStatus, DEFAULT_OPERATION_ORIGIN,
+};
 use sha2::{Digest, Sha256};
 use std::path::Path;
+use std::time::{Duration, Instant};
 use tokio::io::AsyncReadExt;
 use uuid::Uuid;
 
@@ -21,12 +24,40 @@ pub async fn launch_bat(
     arguments: Vec<String>,
     timeout_sec: u64,
 ) -> usize {
+    launch_bat_with_origin(
+        state,
+        targets,
+        path,
+        working_dir,
+        arguments,
+        timeout_sec,
+        DEFAULT_OPERATION_ORIGIN.to_string(),
+    )
+    .await
+}
+
+pub async fn launch_bat_with_origin(
+    state: NetworkState,
+    targets: Vec<String>,
+    path: String,
+    working_dir: Option<String>,
+    arguments: Vec<String>,
+    timeout_sec: u64,
+    origin: String,
+) -> usize {
     let timeout_sec = timeout_sec.min(state.config.execution.max_timeout_sec);
     let mut launched = 0;
     for agent_id in targets {
         let command_id = format!("cmd-{}", Uuid::new_v4());
         let details = format!("Запуск {path} с таймаутом {timeout_sec} c");
-        state.mark_operation_queued("run_bat", &agent_id, &command_id, &path, details);
+        state.mark_operation_queued_with_origin(
+            "run_bat",
+            &agent_id,
+            &command_id,
+            &path,
+            details,
+            &origin,
+        );
         if !state.is_online(&agent_id) {
             state.finish_operation(
                 &agent_id,
@@ -49,10 +80,18 @@ pub async fn launch_bat(
         match state.send_message(&agent_id, &message).await {
             Ok(()) => {
                 launched += 1;
+                let mut updated = None;
                 if let Ok(mut ui) = state.ui.write() {
                     ui.update_operation(&agent_id, &command_id, |entry| {
-                        entry.status = TaskStatus::Running
+                        entry.status = TaskStatus::Running;
+                        updated = Some(entry.clone());
                     });
+                }
+                if let Some(entry) = updated {
+                    let seq = state.operator_bus.next_seq();
+                    state
+                        .operator_bus
+                        .publish(OperatorEvent::OperationUpdated { seq, entry });
                 }
             }
             Err(error) => {
@@ -103,6 +142,32 @@ pub async fn send_file_to_targets_ex(
     action_arguments: Vec<String>,
     action_working_dir: Option<String>,
 ) -> Result<usize> {
+    send_file_to_targets_with_origin(
+        state,
+        targets,
+        source_path,
+        destination,
+        run_after,
+        timeout_sec,
+        action_arguments,
+        action_working_dir,
+        DEFAULT_OPERATION_ORIGIN.to_string(),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn send_file_to_targets_with_origin(
+    state: NetworkState,
+    targets: Vec<String>,
+    source_path: String,
+    destination: Option<String>,
+    run_after: bool,
+    timeout_sec: u64,
+    action_arguments: Vec<String>,
+    action_working_dir: Option<String>,
+    origin: String,
+) -> Result<usize> {
     let source = Path::new(&source_path);
     let metadata = tokio::fs::metadata(source)
         .await
@@ -142,6 +207,7 @@ pub async fn send_file_to_targets_ex(
         let transfer_destination = substitute_agent_token(&remote_path_template, &agent_id);
         let transfer_arguments = action_arguments.clone();
         let transfer_working_dir = action_working_dir.clone();
+        let transfer_origin = origin.clone();
         tokio::spawn(async move {
             send_file_to_agent(
                 transfer_state,
@@ -155,6 +221,7 @@ pub async fn send_file_to_targets_ex(
                 timeout_sec,
                 transfer_arguments,
                 transfer_working_dir,
+                transfer_origin,
             )
             .await;
         });
@@ -262,29 +329,30 @@ async fn send_file_to_agent(
     timeout_sec: u64,
     action_arguments: Vec<String>,
     action_working_dir: Option<String>,
+    origin: String,
 ) {
     let transfer_id = format!("tr-{}", Uuid::new_v4());
+    let initial_progress = crate::state::TransferProgress {
+        transfer_id: transfer_id.clone(),
+        agent_id: agent_id.clone(),
+        file_name: file_name.clone(),
+        bytes_sent: 0,
+        total_bytes: size,
+        status: "в очереди".into(),
+        source_path: source_path.clone(),
+        destination: destination.clone(),
+        run_after,
+        timeout_sec,
+        action_arguments: action_arguments.clone(),
+        action_working_dir: action_working_dir.clone(),
+        retryable: false,
+        finished_at: None,
+    };
     if let Ok(mut ui) = state.ui.write() {
-        ui.transfer_progress.insert(
-            transfer_id.clone(),
-            crate::state::TransferProgress {
-                transfer_id: transfer_id.clone(),
-                agent_id: agent_id.clone(),
-                file_name: file_name.clone(),
-                bytes_sent: 0,
-                total_bytes: size,
-                status: "в очереди".into(),
-                source_path: source_path.clone(),
-                destination: destination.clone(),
-                run_after,
-                timeout_sec,
-                action_arguments: action_arguments.clone(),
-                action_working_dir: action_working_dir.clone(),
-                retryable: false,
-                finished_at: None,
-            },
-        );
+        ui.transfer_progress
+            .insert(transfer_id.clone(), initial_progress.clone());
     }
+    state.emit_transfer_update(initial_progress);
     state.record_operation(OperationEntry {
         timestamp: Utc::now(),
         operation_type: if run_after {
@@ -301,6 +369,7 @@ async fn send_file_to_agent(
         stderr: String::new(),
         error: None,
         details: format!("Отправка {} байт в {}", size, destination),
+        origin,
     });
 
     if !state.is_online(&agent_id) {
@@ -329,13 +398,28 @@ async fn send_file_to_agent(
     };
     let _permit = permit;
 
-    if let Ok(mut ui) = state.ui.write() {
-        if let Some(progress) = ui.transfer_progress.get_mut(&transfer_id) {
+    let (updated_progress, updated_op) = if let Ok(mut ui) = state.ui.write() {
+        let p = ui.transfer_progress.get_mut(&transfer_id).map(|progress| {
             progress.status = "передача".into();
-        }
-        ui.update_operation(&agent_id, &transfer_id, |entry| {
-            entry.status = TaskStatus::Running
+            progress.clone()
         });
+        let mut op = None;
+        ui.update_operation(&agent_id, &transfer_id, |entry| {
+            entry.status = TaskStatus::Running;
+            op = Some(entry.clone());
+        });
+        (p, op)
+    } else {
+        (None, None)
+    };
+    if let Some(progress) = updated_progress {
+        state.emit_transfer_update(progress);
+    }
+    if let Some(entry) = updated_op {
+        let seq = state.operator_bus.next_seq();
+        state
+            .operator_bus
+            .publish(OperatorEvent::OperationUpdated { seq, entry });
     }
 
     let result = send_file_inner(
@@ -393,12 +477,18 @@ async fn send_file_to_agent(
                     String::new(),
                     Some("Таймаут ожидания подтверждения от агента".into()),
                 );
-                if let Ok(mut ui) = state.ui.write() {
-                    if let Some(progress) = ui.transfer_progress.get_mut(&transfer_id) {
+                let updated_progress = if let Ok(mut ui) = state.ui.write() {
+                    ui.transfer_progress.get_mut(&transfer_id).map(|progress| {
                         progress.status = "таймаут подтверждения".into();
                         progress.retryable = true;
                         progress.finished_at = Some(Utc::now());
-                    }
+                        progress.clone()
+                    })
+                } else {
+                    None
+                };
+                if let Some(progress) = updated_progress {
+                    state.emit_transfer_update(progress);
                 }
                 break;
             }
@@ -418,11 +508,18 @@ async fn send_file_to_agent(
                 String::new(),
                 Some("Передача отменена администратором".into()),
             );
-            if let Ok(mut ui) = state.ui.write() {
-                if let Some(progress) = ui.transfer_progress.get_mut(&transfer_id) {
+            let updated_progress = if let Ok(mut ui) = state.ui.write() {
+                ui.transfer_progress.get_mut(&transfer_id).map(|progress| {
                     progress.status = "отменена".into();
                     progress.retryable = true;
-                }
+                    progress.finished_at = Some(Utc::now());
+                    progress.clone()
+                })
+            } else {
+                None
+            };
+            if let Some(progress) = updated_progress {
+                state.emit_transfer_update(progress);
             }
         } else {
             fail_transfer(
@@ -515,6 +612,7 @@ async fn send_file_inner(
         .clamp(16 * 1024, 4 * 1024 * 1024);
     let mut buffer = vec![0_u8; chunk_size];
     let mut offset = 0_u64;
+    let mut last_emit = Instant::now();
     loop {
         if state.aborted_transfers.contains_key(transfer_id) {
             state.aborted_transfers.remove(transfer_id);
@@ -536,22 +634,42 @@ async fn send_file_inner(
         })
         .await?;
         offset += read as u64;
-        if let Ok(mut ui) = state.ui.write() {
-            if let Some(progress) = ui.transfer_progress.get_mut(transfer_id) {
-                progress.bytes_sent = offset;
-                progress.status = format!("передано {} / {}", offset, size);
-            }
+        let should_emit = last_emit.elapsed() >= Duration::from_millis(150);
+        let updated_progress = if let Ok(mut ui) = state.ui.write() {
+            ui.transfer_progress
+                .get_mut(transfer_id)
+                .and_then(|progress| {
+                    progress.bytes_sent = offset;
+                    progress.status = format!("передано {} / {}", offset, size);
+                    if should_emit {
+                        Some(progress.clone())
+                    } else {
+                        None
+                    }
+                })
+        } else {
+            None
+        };
+        if let Some(progress) = updated_progress {
+            last_emit = Instant::now();
+            state.emit_transfer_update(progress);
         }
     }
     send_epoch(&Message::FileEnd {
         transfer_id: transfer_id.to_string(),
     })
     .await?;
-    if let Ok(mut ui) = state.ui.write() {
-        if let Some(progress) = ui.transfer_progress.get_mut(transfer_id) {
+    let updated_progress = if let Ok(mut ui) = state.ui.write() {
+        ui.transfer_progress.get_mut(transfer_id).map(|progress| {
             progress.bytes_sent = size;
             progress.status = "ожидание подтверждения".into();
-        }
+            progress.clone()
+        })
+    } else {
+        None
+    };
+    if let Some(progress) = updated_progress {
+        state.emit_transfer_update(progress);
     }
     Ok(())
 }
@@ -574,10 +692,17 @@ async fn fail_transfer(state: &NetworkState, agent_id: &str, transfer_id: &str, 
         String::new(),
         Some(error.to_string()),
     );
-    if let Ok(mut ui) = state.ui.write() {
-        if let Some(progress) = ui.transfer_progress.get_mut(transfer_id) {
+    let updated_progress = if let Ok(mut ui) = state.ui.write() {
+        ui.transfer_progress.get_mut(transfer_id).map(|progress| {
             progress.status = error.to_string();
             progress.retryable = true;
-        }
+            progress.finished_at = Some(Utc::now());
+            progress.clone()
+        })
+    } else {
+        None
+    };
+    if let Some(progress) = updated_progress {
+        state.emit_transfer_update(progress);
     }
 }

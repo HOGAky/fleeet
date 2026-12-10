@@ -6,6 +6,11 @@ max_concurrent_transfers = 20
 chunk_size_bytes = 65536
 max_message_bytes = 8388608
 
+[operator]
+enabled = true
+bind_address = "127.0.0.1"
+port = 19002
+
 [files]
 storage_dir = "D:\\syscont\\testdata\\server_files"
 max_file_size_mb = 2048

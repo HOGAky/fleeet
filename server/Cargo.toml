@@ -34,4 +34,4 @@ dns-lookup = "2"
 encoding_rs = "0.8"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_NetworkManagement_WNet"] }
+windows-sys = { version = "0.61", features = ["Win32_NetworkManagement_WNet", "Win32_System_Console", "Win32_Foundation"] }

@@ -1,3 +1,14 @@
+pub mod operator;
+pub mod tls_client;
+
+pub use operator::{
+    default_operation_origin, AgentState, AgentStatus, ConsoleSessionState, DeployHostResult,
+    DeployProgressInfo, DiscoveredHostInfo, InstallerShareInfo, JournalFilter, OperationEntry,
+    OperatorCommand, OperatorEvent, OperatorKeyInfo, OperatorMessage, PresetInfo, PresetShell,
+    ScanProgressInfo, ServerInfo, TransferProgressState, DEFAULT_OPERATION_ORIGIN,
+    DEFAULT_OPERATOR_PORT, OPERATOR_PROTOCOL_VERSION,
+};
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -222,6 +233,10 @@ pub fn generate_install_key() -> String {
 
 pub fn generate_agent_token() -> String {
     format!("fkc_agent_{}", random_hex_32())
+}
+
+pub fn generate_operator_token() -> String {
+    format!("fkc_operator_{}", random_hex_32())
 }
 
 fn random_hex_32() -> String {
