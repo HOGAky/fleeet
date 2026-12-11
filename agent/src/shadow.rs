@@ -68,7 +68,10 @@ fn prepare_blocking(control: bool) -> Result<u32> {
                 "protocol=TCP",
                 "localport=3389",
                 "remoteip=localsubnet",
-                "profile=domain,private",
+                // Профиль не ограничиваем: в классах сеть нередко помечена как
+                // «общественная», и правило с domain,private просто не сработает.
+                // Экспозиция уже ограничена remoteip=localsubnet.
+                "profile=any",
                 "enable=yes",
             ],
         )?;

@@ -1252,7 +1252,7 @@ async fn dispatch_command(
             custom_shell,
             timeout_sec,
         } => {
-            let script_result: Result<String> = (|| {
+            let script_result: Result<Vec<u8>> = (|| {
                 let custom_presets = state
                     .custom_presets
                     .read()

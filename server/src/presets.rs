@@ -622,11 +622,18 @@ Get-PhysicalDisk | Format-Table DeviceId, FriendlyName, MediaType, Size, HealthS
     ]
 }
 
-/// Оборачивает PowerShell-скрипт в .bat через -EncodedCommand: устойчиво
-/// к кавычкам, переводам строк и кириллице (base64 от UTF-16LE).
-pub fn wrap_custom_script(shell: fleetcontrol_shared::PresetShell, script: &str) -> String {
+/// Оборачивает скрипт в байты .bat-файла. PowerShell — через -EncodedCommand:
+/// устойчиво к кавычкам, переводам строк и кириллице (base64 от UTF-16LE).
+/// CMD — кодируется в CP866: cmd.exe разбирает .bat в OEM-кодировке консоли,
+/// поэтому UTF-8-кириллица в пользовательских пресетах превращалась бы в мусор.
+/// Заодно нормализуем переводы строк в CRLF — cmd чувствителен к голым LF.
+pub fn wrap_custom_script(shell: fleetcontrol_shared::PresetShell, script: &str) -> Vec<u8> {
     match shell {
-        fleetcontrol_shared::PresetShell::Cmd => script.to_string(),
+        fleetcontrol_shared::PresetShell::Cmd => {
+            let normalized = script.replace("\r\n", "\n").replace('\n', "\r\n");
+            let (bytes, _, _) = encoding_rs::IBM866.encode(&normalized);
+            bytes.into_owned()
+        }
         fleetcontrol_shared::PresetShell::PowerShell => {
             let wide: Vec<u8> = script
                 .encode_utf16()
@@ -637,6 +644,7 @@ pub fn wrap_custom_script(shell: fleetcontrol_shared::PresetShell, script: &str)
             format!(
                 "@echo off\r\npowershell -NoProfile -ExecutionPolicy Bypass -EncodedCommand {encoded}\r\necho EXITCODE=%errorlevel%\r\n"
             )
+            .into_bytes()
         }
     }
 }
@@ -745,8 +753,20 @@ mod tests {
             .unwrap();
         let wrapped =
             super::wrap_custom_script(fleetcontrol_shared::PresetShell::PowerShell, ps.script);
-        assert!(wrapped.contains("-EncodedCommand"));
-        assert!(wrapped.starts_with("@echo off"));
+        let text = String::from_utf8(wrapped).unwrap();
+        assert!(text.contains("-EncodedCommand"));
+        assert!(text.starts_with("@echo off"));
+    }
+
+    #[test]
+    fn wrap_cmd_encodes_cyrillic_as_cp866() {
+        let wrapped =
+            super::wrap_custom_script(fleetcontrol_shared::PresetShell::Cmd, "echo Привет\n");
+        // «П» в CP866 — 0x8F; UTF-8-последовательности (0xD0+) быть не должно.
+        assert!(wrapped.contains(&0x8F));
+        assert!(!wrapped.contains(&0xD0));
+        // LF нормализуется в CRLF.
+        assert!(wrapped.windows(2).any(|w| w == b"\r\n"));
     }
 
     #[test]
