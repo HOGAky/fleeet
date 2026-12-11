@@ -7,11 +7,12 @@ use chrono::{DateTime, Utc};
 use eframe::egui::{self, Color32, RichText, ScrollArea, TextEdit};
 use fleetcontrol_shared::{
     AgentState, AgentStatus, HallLayout, JournalFilter, OperationEntry, OperatorCommand,
-    PresetShell, RunBatAction, ShadowTarget, TaskStatus,
+    PresetInfo, PresetShell, RunBatAction, ShadowTarget, TaskStatus,
 };
 use fleetcontrol_ui_kit::{
-    clear_saved_rdp_credentials, launch_rdp_shadow, show_hall_map, view_mode_switcher,
-    AgentViewMode, HallMapOptions, HallMapState, HallMenuAction, HallTileEditor, HallZoneEditor,
+    clear_saved_rdp_credentials, hall_handbook_ui, launch_rdp_shadow, show_hall_map,
+    view_mode_switcher, AgentViewMode, HallHandbookAction, HallHandbookState, HallMapOptions,
+    HallMapState, HallMenuAction, HallTileEditor, HallZoneEditor,
 };
 use tokio::runtime::Runtime;
 use uuid::Uuid;
@@ -48,6 +49,8 @@ struct PerServerUi {
     hall_zone_draft: HallZoneEditor,
     hall_tile_editor: Option<HallTileEditor>,
     hall_power_confirm: Option<(HallMenuAction, Vec<String>)>,
+    handbook_open: bool,
+    handbook_state: HallHandbookState,
     shadow_pending: Option<Receiver<Result<serde_json::Value, String>>>,
     target_mode: TargetMode,
     alias_editing: Option<(String, String)>,
@@ -107,6 +110,8 @@ impl Default for PerServerUi {
             hall_zone_draft: HallZoneEditor::default(),
             hall_tile_editor: None,
             hall_power_confirm: None,
+            handbook_open: false,
+            handbook_state: HallHandbookState::default(),
             shadow_pending: None,
             target_mode: TargetMode::Selected,
             alias_editing: None,
@@ -1046,6 +1051,13 @@ impl OperatorApp {
                 ui.selectable_value(&mut ui_state.tab, ServerTab::Console, "Консоль");
                 ui.selectable_value(&mut ui_state.tab, ServerTab::Journal, "Журнал");
                 ui.selectable_value(&mut ui_state.tab, ServerTab::Settings, "Настройки сервера");
+                ui.separator();
+                if ui.button("Справочник команд").clicked() {
+                    ui_state.handbook_open = true;
+                    handle.send_command(OperatorCommand::GetPresets {
+                        request_id: new_req_id(),
+                    });
+                }
             });
             if let Some(msg) = &status_msg {
                 ui.label(RichText::new(msg).color(Color32::YELLOW));
@@ -1152,6 +1164,15 @@ impl OperatorApp {
             });
         });
         render_hall_power_confirm(ctx, ui_state, &handle);
+        render_hall_handbook(
+            ctx,
+            ui_state,
+            &handle,
+            server_info
+                .as_ref()
+                .map(|info| info.presets.as_slice())
+                .unwrap_or(&[]),
+        );
 
         if go_back {
             self.active_server_id = None;
@@ -1660,7 +1681,12 @@ fn handle_hall_menu_action(
                 });
             }
         }
-        HallMenuAction::OpenHandbook => ui_state.tab = ServerTab::Bat,
+        HallMenuAction::OpenHandbook => {
+            ui_state.handbook_open = true;
+            handle.send_command(OperatorCommand::GetPresets {
+                request_id: new_req_id(),
+            });
+        }
         HallMenuAction::SendFile => ui_state.tab = ServerTab::Files,
         HallMenuAction::RunBat => ui_state.tab = ServerTab::Bat,
         HallMenuAction::Wake => {
@@ -1740,6 +1766,61 @@ fn render_hall_power_confirm(
         ui_state.hall_power_confirm = None;
     } else if cancelled {
         ui_state.hall_power_confirm = None;
+    }
+}
+
+fn render_hall_handbook(
+    ctx: &egui::Context,
+    ui_state: &mut PerServerUi,
+    handle: &ServerConnectionHandle,
+    presets: &[PresetInfo],
+) {
+    if !ui_state.handbook_open {
+        return;
+    }
+    let mut open = ui_state.handbook_open;
+    let mut action = HallHandbookAction::None;
+    egui::Window::new("Справочник команд")
+        .open(&mut open)
+        .default_size(egui::Vec2::new(980.0, 640.0))
+        .show(ctx, |ui| {
+            action = hall_handbook_ui(
+                ui,
+                &mut ui_state.handbook_state,
+                presets,
+                &ui_state.selected_agents,
+            );
+        });
+    ui_state.handbook_open = open;
+    let mut targets: Vec<String> = ui_state.selected_agents.iter().cloned().collect();
+    targets.sort();
+    match action {
+        HallHandbookAction::RunSelected(execution) => {
+            if !targets.is_empty() {
+                handle.send_command(OperatorCommand::RunPreset {
+                    request_id: new_req_id(),
+                    targets,
+                    preset_id: execution.preset_id,
+                    custom_script: execution.custom_script,
+                    custom_shell: execution.custom_shell,
+                    timeout_sec: ui_state.bat_timeout,
+                });
+            }
+        }
+        HallHandbookAction::Copy(script) => ctx.copy_text(script),
+        HallHandbookAction::Save(preset) => {
+            handle.send_command(OperatorCommand::PresetSave {
+                request_id: new_req_id(),
+                preset,
+            });
+        }
+        HallHandbookAction::Delete(preset_id) => {
+            handle.send_command(OperatorCommand::PresetDelete {
+                request_id: new_req_id(),
+                preset_id,
+            });
+        }
+        HallHandbookAction::None => {}
     }
 }
 

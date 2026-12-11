@@ -354,6 +354,243 @@ Get-Volume | Format-Table DriveLetter, FileSystemLabel, FileSystem -AutoSize | O
             dangerous: true,
             script: "@echo off\r\nshutdown /s /t 0\r\necho EXITCODE=%errorlevel%\r\n",
         },
+        // ---------- Справочник: USB и периферия ----------
+        Preset {
+            id: "usb-disable-now",
+            category: "USB и периферия",
+            name: "Мгновенно отключить USB-флешки",
+            description: "Отключает уже подключённые USB Mass Storage через Disable-PnpDevice. Устройства остаются в системе выключенными.",
+            shell: Shell::PowerShell,
+            dangerous: false,
+            script: r#"Get-PnpDevice -Class USB -ErrorAction SilentlyContinue |
+    Where-Object { $_.FriendlyName -match 'Mass Storage|USB Flash|Flash Drive|USB-накоп' } |
+    Disable-PnpDevice -Confirm:$false -ErrorAction SilentlyContinue
+Get-PnpDevice -Class USB -ErrorAction SilentlyContinue | Format-Table Status, FriendlyName, InstanceId -AutoSize | Out-String -Width 220"#,
+        },
+        Preset {
+            id: "usb-disable-device",
+            category: "USB и периферия",
+            name: "Отключить устройство по InstanceId",
+            description: "Отключает конкретное PnP-устройство. Сначала получите InstanceId командой «Показать USB-устройства».",
+            shell: Shell::PowerShell,
+            dangerous: false,
+            script: r#"$id = '{instance_id}'
+Disable-PnpDevice -InstanceId $id -Confirm:$false
+Get-PnpDevice -InstanceId $id | Format-Table Status, FriendlyName, InstanceId -AutoSize | Out-String -Width 220"#,
+        },
+        Preset {
+            id: "usb-enable-device",
+            category: "USB и периферия",
+            name: "Включить устройство по InstanceId",
+            description: "Возвращает ранее отключённое PnP-устройство по InstanceId.",
+            shell: Shell::PowerShell,
+            dangerous: false,
+            script: r#"$id = '{instance_id}'
+Enable-PnpDevice -InstanceId $id -Confirm:$false
+Get-PnpDevice -InstanceId $id | Format-Table Status, FriendlyName, InstanceId -AutoSize | Out-String -Width 220"#,
+        },
+        Preset {
+            id: "usb-pnputil-disable",
+            category: "USB и периферия",
+            name: "Отключить устройство через pnputil",
+            description: "Низкоуровневое отключение по InstanceId через pnputil; подходит, если Disable-PnpDevice недоступен.",
+            shell: Shell::Cmd,
+            dangerous: false,
+            script: "@echo off\r\npnputil /disable-device \"{instance_id}\"\r\necho EXITCODE=%errorlevel%\r\n",
+        },
+        // ---------- Справочник: сеть и сайты ----------
+        Preset {
+            id: "net-block-domain",
+            category: "Сеть и сайты",
+            name: "Заблокировать сайт через hosts",
+            description: "Добавляет домен в hosts и выключает DoH в Chrome/Edge политиками. Маркер FleetControl нужен для безопасной очистки.",
+            shell: Shell::PowerShell,
+            dangerous: false,
+            script: r#"$domain = '{domain}'
+$hosts = "$env:WINDIR\System32\drivers\etc\hosts"
+$line = "127.0.0.1`t$domain`t# FleetControl"
+if (-not (Select-String -Path $hosts -Pattern ([regex]::Escape($line)) -Quiet)) {
+    Add-Content -Path $hosts -Value $line
+}
+foreach ($root in @('HKLM:\SOFTWARE\Policies\Google\Chrome','HKLM:\SOFTWARE\Policies\Microsoft\Edge')) {
+    New-Item -Path $root -Force | Out-Null
+    New-ItemProperty -Path $root -Name DnsOverHttpsMode -PropertyType DWord -Value 0 -Force | Out-Null
+}
+Write-Output "Blocked: $domain""#,
+        },
+        Preset {
+            id: "net-unblock-domain",
+            category: "Сеть и сайты",
+            name: "Разблокировать сайт",
+            description: "Убирает строку домена с маркером FleetControl из hosts. Чужие записи не трогает.",
+            shell: Shell::PowerShell,
+            dangerous: false,
+            script: r#"$domain = '{domain}'
+$hosts = "$env:WINDIR\System32\drivers\etc\hosts"
+$lines = Get-Content $hosts -ErrorAction SilentlyContinue
+$kept = $lines | Where-Object { -not ($_ -match [regex]::Escape($domain) -and $_ -match 'FleetControl') }
+Set-Content -Path $hosts -Value $kept
+Write-Output "Unblocked: $domain""#,
+        },
+        Preset {
+            id: "net-clear-hosts-block",
+            category: "Сеть и сайты",
+            name: "Очистить блокировки FleetControl",
+            description: "Удаляет все строки hosts с маркером FleetControl и возвращает DoH-политики браузеров к значению by default.",
+            shell: Shell::PowerShell,
+            dangerous: false,
+            script: r#"$hosts = "$env:WINDIR\System32\drivers\etc\hosts"
+$lines = Get-Content $hosts -ErrorAction SilentlyContinue
+Set-Content -Path $hosts -Value ($lines | Where-Object { $_ -notmatch 'FleetControl' })
+foreach ($root in @('HKLM:\SOFTWARE\Policies\Google\Chrome','HKLM:\SOFTWARE\Policies\Microsoft\Edge')) {
+    Remove-ItemProperty -Path $root -Name DnsOverHttpsMode -ErrorAction SilentlyContinue
+}
+Write-Output 'FleetControl hosts blocks removed'"#,
+        },
+        Preset {
+            id: "net-connections",
+            category: "Сеть и сайты",
+            name: "Активные сетевые соединения",
+            description: "Показывает netstat -ano и связанные процессы. Ничего не меняет.",
+            shell: Shell::Cmd,
+            dangerous: false,
+            script: "@echo off\r\nnetstat -ano\r\n",
+        },
+        // ---------- Справочник: процессы ----------
+        Preset {
+            id: "proc-top-ram",
+            category: "Процессы",
+            name: "Топ процессов по памяти",
+            description: "Список процессов, отсортированный по занятой RAM.",
+            shell: Shell::PowerShell,
+            dangerous: false,
+            script: r#"Get-Process | Sort-Object WorkingSet64 -Descending | Select-Object -First 20 |
+    Format-Table Id, ProcessName, @{N='RAM(MB)';E={[math]::Round($_.WorkingSet64/1MB,1)}}, CPU -AutoSize | Out-String -Width 200"#,
+        },
+        Preset {
+            id: "proc-kill-name",
+            category: "Процессы",
+            name: "Завершить процесс по имени",
+            description: "taskkill /F /IM для имени образа, например chrome.exe. Завершает все процессы с таким именем.",
+            shell: Shell::Cmd,
+            dangerous: false,
+            script: "@echo off\r\ntaskkill /F /IM {process_name}\r\necho EXITCODE=%errorlevel%\r\n",
+        },
+        // ---------- Справочник: политики Windows ----------
+        Preset {
+            id: "policy-disable-taskmgr",
+            category: "Политики Windows",
+            name: "Запретить Диспетчер задач",
+            description: "Ставит пользовательскую политику DisableTaskMgr=1.",
+            shell: Shell::Cmd,
+            dangerous: false,
+            script: "@echo off\r\nreg add \"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\System\" /v DisableTaskMgr /t REG_DWORD /d 1 /f\r\necho EXITCODE=%errorlevel%\r\n",
+        },
+        Preset {
+            id: "policy-enable-taskmgr",
+            category: "Политики Windows",
+            name: "Разрешить Диспетчер задач",
+            description: "Снимает пользовательский запрет DisableTaskMgr.",
+            shell: Shell::Cmd,
+            dangerous: false,
+            script: "@echo off\r\nreg add \"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\System\" /v DisableTaskMgr /t REG_DWORD /d 0 /f\r\necho EXITCODE=%errorlevel%\r\n",
+        },
+        Preset {
+            id: "policy-disable-cmd",
+            category: "Политики Windows",
+            name: "Запретить CMD",
+            description: "DisableCMD=1: запуск cmd.exe блокируется для текущего пользователя.",
+            shell: Shell::Cmd,
+            dangerous: false,
+            script: "@echo off\r\nreg add \"HKCU\\Software\\Policies\\Microsoft\\Windows\\System\" /v DisableCMD /t REG_DWORD /d 1 /f\r\necho EXITCODE=%errorlevel%\r\n",
+        },
+        Preset {
+            id: "policy-enable-cmd",
+            category: "Политики Windows",
+            name: "Разрешить CMD",
+            description: "Снимает пользовательский запрет DisableCMD.",
+            shell: Shell::Cmd,
+            dangerous: false,
+            script: "@echo off\r\nreg add \"HKCU\\Software\\Policies\\Microsoft\\Windows\\System\" /v DisableCMD /t REG_DWORD /d 0 /f\r\necho EXITCODE=%errorlevel%\r\n",
+        },
+        Preset {
+            id: "policy-disable-regedit",
+            category: "Политики Windows",
+            name: "Запретить редактор реестра",
+            description: "DisableRegistryTools=1 для текущего пользователя.",
+            shell: Shell::Cmd,
+            dangerous: false,
+            script: "@echo off\r\nreg add \"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\System\" /v DisableRegistryTools /t REG_DWORD /d 1 /f\r\necho EXITCODE=%errorlevel%\r\n",
+        },
+        Preset {
+            id: "policy-enable-regedit",
+            category: "Политики Windows",
+            name: "Разрешить редактор реестра",
+            description: "Снимает пользовательский запрет DisableRegistryTools.",
+            shell: Shell::Cmd,
+            dangerous: false,
+            script: "@echo off\r\nreg add \"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\System\" /v DisableRegistryTools /t REG_DWORD /d 0 /f\r\necho EXITCODE=%errorlevel%\r\n",
+        },
+        // ---------- Справочник: звук и службы ----------
+        Preset {
+            id: "audio-stop",
+            category: "Звук и службы",
+            name: "Остановить Audiosrv",
+            description: "Останавливает службу Windows Audio до обратного запуска.",
+            shell: Shell::Cmd,
+            dangerous: false,
+            script: "@echo off\r\nnet stop Audiosrv /y\r\necho EXITCODE=%errorlevel%\r\n",
+        },
+        Preset {
+            id: "audio-start",
+            category: "Звук и службы",
+            name: "Запустить Audiosrv",
+            description: "Запускает службу Windows Audio.",
+            shell: Shell::Cmd,
+            dangerous: false,
+            script: "@echo off\r\nnet start Audiosrv\r\necho EXITCODE=%errorlevel%\r\n",
+        },
+        Preset {
+            id: "service-restart",
+            category: "Звук и службы",
+            name: "Перезапустить службу по имени",
+            description: "Выполняет Restart-Service для короткого имени службы, например Spooler.",
+            shell: Shell::PowerShell,
+            dangerous: false,
+            script: r#"Restart-Service -Name '{service_name}' -Force
+Get-Service -Name '{service_name}' | Format-Table Name, Status, DisplayName -AutoSize | Out-String -Width 160"#,
+        },
+        // ---------- Справочник: система и диагностика ----------
+        Preset {
+            id: "system-hardware-summary",
+            category: "Система и диагностика",
+            name: "Сводка о железе",
+            description: "CPU, RAM, GPU, диски и материнская плата. Ничего не меняет.",
+            shell: Shell::PowerShell,
+            dangerous: false,
+            script: r#"Get-CimInstance Win32_ComputerSystem | Format-List Manufacturer, Model, TotalPhysicalMemory | Out-String -Width 200
+Get-CimInstance Win32_Processor | Format-Table Name, NumberOfCores, NumberOfLogicalProcessors -AutoSize | Out-String -Width 200
+Get-CimInstance Win32_VideoController | Format-Table Name, AdapterRAM -AutoSize | Out-String -Width 200
+Get-PhysicalDisk | Format-Table DeviceId, FriendlyName, MediaType, Size, HealthStatus -AutoSize | Out-String -Width 200"#,
+        },
+        Preset {
+            id: "power-shutdown",
+            category: "Система и диагностика",
+            name: "Выключение через 1 минуту",
+            description: "shutdown /s с задержкой 60 секунд и сообщением пользователю.",
+            shell: Shell::Cmd,
+            dangerous: false,
+            script: "@echo off\r\nshutdown /s /t 60 /c \"Shutdown by administrator in 60 seconds\"\r\necho EXITCODE=%errorlevel%\r\n",
+        },
+        Preset {
+            id: "rdp-shadow-rollback",
+            category: "Система и диагностика",
+            name: "Откатить RDP Shadowing",
+            description: "Удаляет правило FleetControl Shadowing, выключает RDP и удаляет политику Shadow.",
+            shell: Shell::Cmd,
+            dangerous: false,
+            script: "@echo off\r\nnetsh advfirewall firewall delete rule name=\"FleetControl Shadowing\"\r\nreg add \"HKLM\\SYSTEM\\CurrentControlSet\\Control\\Terminal Server\" /v fDenyTSConnections /t REG_DWORD /d 1 /f\r\nreg delete \"HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows NT\\Terminal Services\" /v Shadow /f\r\necho EXITCODE=%errorlevel%\r\n",
+        },
         // ---------- Питание/система ----------
         Preset {
             id: "power-reboot",
@@ -387,14 +624,6 @@ Get-Volume | Format-Table DriveLetter, FileSystemLabel, FileSystem -AutoSize | O
 
 /// Оборачивает PowerShell-скрипт в .bat через -EncodedCommand: устойчиво
 /// к кавычкам, переводам строк и кириллице (base64 от UTF-16LE).
-pub fn wrap_script(preset: &Preset) -> String {
-    let shell = match preset.shell {
-        Shell::Cmd => fleetcontrol_shared::PresetShell::Cmd,
-        Shell::PowerShell => fleetcontrol_shared::PresetShell::PowerShell,
-    };
-    wrap_custom_script(shell, preset.script)
-}
-
 pub fn wrap_custom_script(shell: fleetcontrol_shared::PresetShell, script: &str) -> String {
     match shell {
         fleetcontrol_shared::PresetShell::Cmd => script.to_string(),
@@ -412,22 +641,97 @@ pub fn wrap_custom_script(shell: fleetcontrol_shared::PresetShell, script: &str)
     }
 }
 
-pub fn preset_infos() -> Vec<fleetcontrol_shared::PresetInfo> {
-    presets()
+pub fn script_parameters(script: &str) -> Vec<String> {
+    let mut result = Vec::new();
+    let mut rest = script;
+    while let Some(start) = rest.find('{') {
+        rest = &rest[start + 1..];
+        let Some(end) = rest.find('}') else {
+            break;
+        };
+        let name = rest[..end].trim();
+        if !name.is_empty()
+            && name
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+            && !result.iter().any(|item| item == name)
+        {
+            result.push(name.to_string());
+        }
+        rest = &rest[end + 1..];
+    }
+    result
+}
+
+fn counter_preset_id(id: &str) -> Option<&'static str> {
+    match id {
+        "ctx-usb-block" => Some("ctx-usb-allow"),
+        "ctx-usb-allow" => Some("ctx-usb-block"),
+        "ctx-audio-mute" => Some("ctx-audio-unmute"),
+        "ctx-audio-unmute" => Some("ctx-audio-mute"),
+        "ctx-power-reboot" => Some("power-abort"),
+        "ctx-power-shutdown" => Some("power-abort"),
+        "power-reboot" => Some("power-abort"),
+        "power-shutdown" => Some("power-abort"),
+        "usb-disable-device" => Some("usb-enable-device"),
+        "net-block-domain" => Some("net-unblock-domain"),
+        "policy-disable-taskmgr" => Some("policy-enable-taskmgr"),
+        "policy-disable-cmd" => Some("policy-enable-cmd"),
+        "policy-disable-regedit" => Some("policy-enable-regedit"),
+        "audio-stop" => Some("audio-start"),
+        "rdp-shadow-rollback" => None,
+        _ => None,
+    }
+}
+
+fn preset_info(preset: Preset) -> fleetcontrol_shared::PresetInfo {
+    fleetcontrol_shared::PresetInfo {
+        id: preset.id.to_string(),
+        category: preset.category.to_string(),
+        name: preset.name.to_string(),
+        description: preset.description.to_string(),
+        shell: match preset.shell {
+            Shell::Cmd => fleetcontrol_shared::PresetShell::Cmd,
+            Shell::PowerShell => fleetcontrol_shared::PresetShell::PowerShell,
+        },
+        dangerous: preset.dangerous,
+        script: preset.script.to_string(),
+        parameters: script_parameters(preset.script),
+        counter_preset_id: counter_preset_id(preset.id).map(str::to_string),
+        custom: false,
+    }
+}
+
+pub fn preset_infos(
+    custom_presets: &[crate::config::CustomPresetSection],
+) -> Vec<fleetcontrol_shared::PresetInfo> {
+    let mut result: Vec<_> = presets().into_iter().map(preset_info).collect();
+    result.extend(
+        custom_presets
+            .iter()
+            .map(|preset| fleetcontrol_shared::PresetInfo {
+                id: preset.id.clone(),
+                category: preset.category.clone(),
+                name: preset.name.clone(),
+                description: preset.description.clone(),
+                shell: preset.shell,
+                dangerous: preset.dangerous,
+                script: preset.script.clone(),
+                parameters: script_parameters(&preset.script),
+                counter_preset_id: None,
+                custom: true,
+            }),
+    );
+    result
+}
+
+pub fn preset_by_id(
+    custom_presets: &[crate::config::CustomPresetSection],
+    preset_id: &str,
+) -> Option<fleetcontrol_shared::PresetInfo> {
+    preset_infos(custom_presets)
         .into_iter()
-        .map(|preset| fleetcontrol_shared::PresetInfo {
-            id: preset.id.to_string(),
-            category: preset.category.to_string(),
-            name: preset.name.to_string(),
-            description: preset.description.to_string(),
-            shell: match preset.shell {
-                Shell::Cmd => fleetcontrol_shared::PresetShell::Cmd,
-                Shell::PowerShell => fleetcontrol_shared::PresetShell::PowerShell,
-            },
-            dangerous: preset.dangerous,
-            script: preset.script.to_string(),
-        })
-        .collect()
+        .find(|preset| preset.id == preset_id)
 }
 
 #[cfg(test)]
@@ -439,7 +743,8 @@ mod tests {
             .iter()
             .find(|preset| preset.shell == super::Shell::PowerShell)
             .unwrap();
-        let wrapped = super::wrap_script(ps);
+        let wrapped =
+            super::wrap_custom_script(fleetcontrol_shared::PresetShell::PowerShell, ps.script);
         assert!(wrapped.contains("-EncodedCommand"));
         assert!(wrapped.starts_with("@echo off"));
     }

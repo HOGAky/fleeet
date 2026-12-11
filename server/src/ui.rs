@@ -5,10 +5,11 @@ use std::sync::Arc;
 
 use chrono::Utc;
 use eframe::egui::{self, Color32, RichText, ScrollArea, TextEdit};
-use fleetcontrol_shared::{HallLayout, TaskStatus};
+use fleetcontrol_shared::{HallLayout, PresetInfo, TaskStatus};
 use fleetcontrol_ui_kit::{
-    clear_saved_rdp_credentials, launch_rdp_shadow, show_hall_map, view_mode_switcher,
-    AgentViewMode, HallMapOptions, HallMapState, HallMenuAction, HallTileEditor, HallZoneEditor,
+    clear_saved_rdp_credentials, hall_handbook_ui, launch_rdp_shadow, show_hall_map,
+    view_mode_switcher, AgentViewMode, HallHandbookAction, HallHandbookState, HallMapOptions,
+    HallMapState, HallMenuAction, HallPresetExecution, HallTileEditor, HallZoneEditor,
 };
 use sha2::{Digest, Sha256};
 use std::io::Read;
@@ -60,6 +61,8 @@ pub struct FleetControlApp {
     hall_zone_draft: HallZoneEditor,
     hall_tile_editor: Option<HallTileEditor>,
     hall_power_confirm: Option<(HallMenuAction, Vec<String>)>,
+    handbook_open: bool,
+    handbook_state: HallHandbookState,
     target_mode: TargetMode,
     status_message: String,
 
@@ -147,6 +150,8 @@ impl FleetControlApp {
             hall_zone_draft: HallZoneEditor::default(),
             hall_tile_editor: None,
             hall_power_confirm: None,
+            handbook_open: false,
+            handbook_state: HallHandbookState::default(),
             target_mode: TargetMode::Selected,
             status_message: String::new(),
             file_path: String::new(),
@@ -305,6 +310,10 @@ impl FleetControlApp {
                 ui.selectable_value(&mut self.tab, Tab::Console, "Консоль");
                 ui.selectable_value(&mut self.tab, Tab::Journal, "Журнал");
                 ui.selectable_value(&mut self.tab, Tab::Settings, "Настройки");
+                ui.separator();
+                if ui.button("Справочник команд").clicked() {
+                    self.handbook_open = true;
+                }
             });
             if !self.status_message.is_empty() {
                 ui.label(RichText::new(&self.status_message).color(Color32::YELLOW));
@@ -650,15 +659,128 @@ impl FleetControlApp {
         targets
     }
 
+    fn preset_infos(&self) -> Vec<PresetInfo> {
+        let custom = self
+            .network
+            .custom_presets
+            .read()
+            .map(|presets| presets.clone())
+            .unwrap_or_default();
+        crate::presets::preset_infos(&custom)
+    }
+
     fn run_preset_by_id(&mut self, preset_id: &str, targets: Vec<String>) {
-        let Some(preset) = crate::presets::presets()
-            .into_iter()
-            .find(|preset| preset.id == preset_id)
-        else {
+        let custom = self
+            .network
+            .custom_presets
+            .read()
+            .map(|presets| presets.clone())
+            .unwrap_or_default();
+        let Some(preset) = crate::presets::preset_by_id(&custom, preset_id) else {
             self.status_message = format!("Пресет {preset_id} не найден");
             return;
         };
         self.run_preset(&preset, targets);
+    }
+
+    fn run_preset_execution(&mut self, execution: HallPresetExecution, targets: Vec<String>) {
+        if targets.is_empty() {
+            self.status_message = "Не выбраны целевые ПК".into();
+            return;
+        }
+        let Some(script) = execution.custom_script else {
+            self.run_preset_by_id(&execution.preset_id, targets);
+            return;
+        };
+        let shell = execution
+            .custom_shell
+            .unwrap_or(fleetcontrol_shared::PresetShell::Cmd);
+        self.run_script_text(&execution.preset_id, shell, &script, targets);
+    }
+
+    fn save_custom_preset(&mut self, preset: PresetInfo) {
+        let mut custom = self
+            .network
+            .custom_presets
+            .read()
+            .map(|presets| presets.clone())
+            .unwrap_or_default();
+        let section = crate::config::CustomPresetSection {
+            id: preset.id.clone(),
+            category: preset.category,
+            name: preset.name.clone(),
+            description: preset.description,
+            shell: preset.shell,
+            dangerous: preset.dangerous,
+            script: preset.script,
+        };
+        if let Some(existing) = custom.iter_mut().find(|item| item.id == section.id) {
+            *existing = section;
+        } else {
+            custom.push(section);
+        }
+        match crate::config::update_custom_presets(&self.config_path, &custom) {
+            Ok(()) => {
+                if let Ok(mut guard) = self.network.custom_presets.write() {
+                    *guard = custom;
+                }
+                self.handbook_state.editor = None;
+                self.status_message = format!("Пресет «{}» сохранён", preset.name);
+            }
+            Err(error) => {
+                self.status_message = format!("Не удалось сохранить пресет: {error}");
+            }
+        }
+    }
+
+    fn delete_custom_preset(&mut self, preset_id: String) {
+        let mut custom = self
+            .network
+            .custom_presets
+            .read()
+            .map(|presets| presets.clone())
+            .unwrap_or_default();
+        custom.retain(|preset| preset.id != preset_id);
+        match crate::config::update_custom_presets(&self.config_path, &custom) {
+            Ok(()) => {
+                if let Ok(mut guard) = self.network.custom_presets.write() {
+                    *guard = custom;
+                }
+                self.status_message = format!("Пресет {preset_id} удалён");
+            }
+            Err(error) => {
+                self.status_message = format!("Не удалось удалить пресет: {error}");
+            }
+        }
+    }
+
+    fn handbook_window(&mut self, ctx: &egui::Context) {
+        if !self.handbook_open {
+            return;
+        }
+        let presets = self.preset_infos();
+        let selected = self.selected_agents.clone();
+        let mut open = self.handbook_open;
+        let mut action = HallHandbookAction::None;
+        egui::Window::new("Справочник команд")
+            .open(&mut open)
+            .default_size(egui::Vec2::new(980.0, 640.0))
+            .show(ctx, |ui| {
+                action = hall_handbook_ui(ui, &mut self.handbook_state, &presets, &selected);
+            });
+        self.handbook_open = open;
+        match action {
+            HallHandbookAction::RunSelected(execution) => {
+                self.run_preset_execution(execution, self.hall_targets());
+            }
+            HallHandbookAction::Copy(script) => {
+                ctx.copy_text(script);
+                self.status_message = "Скрипт скопирован".into();
+            }
+            HallHandbookAction::Save(preset) => self.save_custom_preset(preset),
+            HallHandbookAction::Delete(preset_id) => self.delete_custom_preset(preset_id),
+            HallHandbookAction::None => {}
+        }
     }
 
     fn open_hall_consoles(&mut self, targets: Vec<String>) {
@@ -697,7 +819,7 @@ impl FleetControlApp {
                 }
             }
             HallMenuAction::RemoteConsole => self.open_hall_consoles(targets),
-            HallMenuAction::OpenHandbook => self.tab = Tab::Bat,
+            HallMenuAction::OpenHandbook => self.handbook_open = true,
             HallMenuAction::SendFile => self.tab = Tab::Files,
             HallMenuAction::RunBat => self.tab = Tab::Bat,
             HallMenuAction::Wake => {
@@ -1142,14 +1264,20 @@ impl FleetControlApp {
         });
     }
 
-    /// Пишет пресет во временный .bat (PowerShell — через EncodedCommand-обёртку)
+    /// Пишет скрипт во временный .bat (PowerShell — через EncodedCommand-обёртку)
     /// и рассылает на цели стандартным механизмом «отправить и запустить».
-    fn run_preset(&mut self, preset: &crate::presets::Preset, targets: Vec<String>) {
+    fn run_script_text(
+        &mut self,
+        name: &str,
+        shell: fleetcontrol_shared::PresetShell,
+        text: &str,
+        targets: Vec<String>,
+    ) {
         if targets.is_empty() {
             self.status_message = "Не выбраны целевые ПК".into();
             return;
         }
-        let script = crate::presets::wrap_script(preset);
+        let script = crate::presets::wrap_custom_script(shell, text);
         // Скрипты стейджим в подкаталоге files.storage_dir (ProgramData, ACL-защищён),
         // а не в общем temp — там их мог подсмотреть/подменить любой локальный пользователь.
         let staging = std::path::Path::new(&self.config.files.storage_dir).join("staging");
@@ -1178,7 +1306,11 @@ impl FleetControlApp {
             .map_err(|error| error.to_string());
             let _ = tx.send(result);
         });
-        self.status_message = format!("Скрипт «{}» отправлен на выполнение", preset.name);
+        self.status_message = format!("Скрипт «{name}» отправлен на выполнение");
+    }
+
+    fn run_preset(&mut self, preset: &PresetInfo, targets: Vec<String>) {
+        self.run_script_text(&preset.name, preset.shell, &preset.script, targets);
     }
 
     fn bat_tab(&mut self, ui: &mut egui::Ui) {
@@ -1189,30 +1321,33 @@ impl FleetControlApp {
         ui.group(|ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Готовые скрипты").strong());
-                let presets = crate::presets::presets();
+                let presets = self.preset_infos();
                 let current_name = self
                     .preset_selected
                     .as_deref()
                     .and_then(|id| presets.iter().find(|preset| preset.id == id))
-                    .map(|preset| preset.name)
+                    .map(|preset| preset.name.as_str())
                     .unwrap_or("Выберите скрипт\u{2026}");
                 egui::ComboBox::from_id_salt("preset_picker")
                     .selected_text(current_name)
                     .show_ui(ui, |ui| {
                         let mut last_category = "";
                         for preset in &presets {
-                            if preset.category != last_category {
-                                last_category = preset.category;
+                            if preset.category.as_str() != last_category {
+                                last_category = preset.category.as_str();
                                 ui.separator();
-                                ui.label(RichText::new(preset.category).strong());
+                                ui.label(RichText::new(preset.category.as_str()).strong());
                             }
                             let mut label = preset.name.to_string();
                             if preset.dangerous {
                                 label = format!("\u{26a0} {label}");
                             }
+                            if preset.custom {
+                                label = format!("{label} •");
+                            }
                             if ui
                                 .selectable_label(
-                                    self.preset_selected.as_deref() == Some(preset.id),
+                                    self.preset_selected.as_deref() == Some(preset.id.as_str()),
                                     label,
                                 )
                                 .clicked()
@@ -1226,9 +1361,9 @@ impl FleetControlApp {
             if let Some(preset) = self
                 .preset_selected
                 .as_deref()
-                .and_then(|id| crate::presets::presets().into_iter().find(|p| p.id == id))
+                .and_then(|id| self.preset_infos().into_iter().find(|p| p.id == id))
             {
-                ui.label(preset.description);
+                ui.label(&preset.description);
                 if preset.dangerous {
                     ui.label(
                         RichText::new(
@@ -1239,13 +1374,13 @@ impl FleetControlApp {
                     );
                 }
                 let shell_name = match preset.shell {
-                    crate::presets::Shell::Cmd => "cmd",
-                    crate::presets::Shell::PowerShell => "PowerShell",
+                    fleetcontrol_shared::PresetShell::Cmd => "cmd",
+                    fleetcontrol_shared::PresetShell::PowerShell => "PowerShell",
                 };
                 egui::CollapsingHeader::new(format!("Показать текст скрипта ({shell_name})"))
                     .id_salt("preset_preview")
                     .show(ui, |ui| {
-                        let mut text = preset.script;
+                        let mut text = preset.script.clone();
                         ui.add(
                             TextEdit::multiline(&mut text)
                                 .font(egui::TextStyle::Monospace)
@@ -1263,10 +1398,10 @@ impl FleetControlApp {
         if let Some(preset) = self
             .preset_selected
             .as_deref()
-            .and_then(|id| crate::presets::presets().into_iter().find(|p| p.id == id))
+            .and_then(|id| self.preset_infos().into_iter().find(|p| p.id == id))
         {
             ui.horizontal(|ui| {
-                let awaiting_confirm = self.preset_confirm.as_deref() == Some(preset.id);
+                let awaiting_confirm = self.preset_confirm.as_deref() == Some(preset.id.as_str());
                 if preset.dangerous && !awaiting_confirm {
                     if ui
                         .button(format!("Запустить: {} (опасно)", preset.name))
@@ -2542,6 +2677,7 @@ impl eframe::App for FleetControlApp {
             Tab::Settings => self.settings_tab(ui),
         });
         self.hall_power_confirmation(ctx);
+        self.handbook_window(ctx);
         ctx.request_repaint_after(std::time::Duration::from_millis(100));
     }
 }

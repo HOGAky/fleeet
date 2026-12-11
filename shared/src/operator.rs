@@ -207,6 +207,12 @@ pub struct PresetInfo {
     pub shell: PresetShell,
     pub dangerous: bool,
     pub script: String,
+    #[serde(default)]
+    pub parameters: Vec<String>,
+    #[serde(default)]
+    pub counter_preset_id: Option<String>,
+    #[serde(default)]
+    pub custom: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -541,6 +547,14 @@ pub enum OperatorCommand {
     GetPresets {
         request_id: String,
     },
+    PresetSave {
+        request_id: String,
+        preset: PresetInfo,
+    },
+    PresetDelete {
+        request_id: String,
+        preset_id: String,
+    },
     RotateInstallKey {
         request_id: String,
     },
@@ -782,6 +796,61 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn preset_commands_roundtrip_and_old_info_defaults() {
+        let preset = PresetInfo {
+            id: "user-1".into(),
+            category: "Пользовательские".into(),
+            name: "Блокировка".into(),
+            description: "Тест".into(),
+            shell: PresetShell::PowerShell,
+            dangerous: true,
+            script: "$x='{domain}'".into(),
+            parameters: vec!["domain".into()],
+            counter_preset_id: Some("user-2".into()),
+            custom: true,
+        };
+        let command = OperatorMessage::Command {
+            command: OperatorCommand::PresetSave {
+                request_id: "req-3".into(),
+                preset: preset.clone(),
+            },
+        };
+        let decoded = OperatorMessage::decode(&command.encode().unwrap()).unwrap();
+        assert!(matches!(
+            decoded,
+            OperatorMessage::Command {
+                command: OperatorCommand::PresetSave { .. }
+            }
+        ));
+
+        let delete = OperatorMessage::Command {
+            command: OperatorCommand::PresetDelete {
+                request_id: "req-4".into(),
+                preset_id: preset.id.clone(),
+            },
+        };
+        let decoded = OperatorMessage::decode(&delete.encode().unwrap()).unwrap();
+        assert!(matches!(
+            decoded,
+            OperatorMessage::Command {
+                command: OperatorCommand::PresetDelete { .. }
+            }
+        ));
+
+        let old: PresetInfo = serde_json::from_str(
+            r#"{
+                "id":"old","category":"Категория","name":"Старый",
+                "description":"Описание","shell":"cmd","dangerous":false,
+                "script":"echo ok"
+            }"#,
+        )
+        .unwrap();
+        assert!(old.parameters.is_empty());
+        assert!(old.counter_preset_id.is_none());
+        assert!(!old.custom);
     }
 
     #[test]

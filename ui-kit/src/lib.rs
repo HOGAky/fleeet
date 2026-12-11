@@ -1,7 +1,7 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use egui::{Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2};
-use fleetcontrol_shared::{AgentState, AgentStatus, HallLayout, HallZone};
+use fleetcontrol_shared::{AgentState, AgentStatus, HallLayout, HallZone, PresetInfo, PresetShell};
 
 const TILE_WIDTH: f32 = 146.0;
 const TILE_HEIGHT: f32 = 96.0;
@@ -889,6 +889,443 @@ fn ellipsize(value: &str, max_chars: usize) -> String {
     result
 }
 
+/// Параметры запуска пресета после подстановки значений в `{param}`.
+#[derive(Debug, Clone)]
+pub struct HallPresetExecution {
+    pub preset_id: String,
+    pub custom_script: Option<String>,
+    pub custom_shell: Option<PresetShell>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PresetEditorState {
+    pub preset_id: Option<String>,
+    pub category: String,
+    pub name: String,
+    pub description: String,
+    pub shell: PresetShell,
+    pub dangerous: bool,
+    pub script: String,
+    pub error: Option<String>,
+}
+
+impl Default for PresetEditorState {
+    fn default() -> Self {
+        Self {
+            preset_id: None,
+            category: String::new(),
+            name: String::new(),
+            description: String::new(),
+            shell: PresetShell::Cmd,
+            dangerous: false,
+            script: String::new(),
+            error: None,
+        }
+    }
+}
+
+impl PresetEditorState {
+    fn new() -> Self {
+        Self {
+            category: "Пользовательские".to_string(),
+            shell: PresetShell::PowerShell,
+            ..Self::default()
+        }
+    }
+
+    fn from_preset(preset: &PresetInfo) -> Self {
+        Self {
+            preset_id: Some(preset.id.clone()),
+            category: preset.category.clone(),
+            name: preset.name.clone(),
+            description: preset.description.clone(),
+            shell: preset.shell,
+            dangerous: preset.dangerous,
+            script: preset.script.clone(),
+            error: None,
+        }
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        if self.name.trim().is_empty() {
+            return Err("Название обязательно".to_string());
+        }
+        if self.script.trim().is_empty() {
+            return Err("Скрипт обязателен".to_string());
+        }
+        Ok(())
+    }
+
+    fn to_preset(&self) -> PresetInfo {
+        PresetInfo {
+            id: self
+                .preset_id
+                .clone()
+                .unwrap_or_else(|| format!("user-{}", uuid_like_id(&self.name))),
+            category: self.category.trim().to_string(),
+            name: self.name.trim().to_string(),
+            description: self.description.trim().to_string(),
+            shell: self.shell,
+            dangerous: self.dangerous,
+            script: self.script.clone(),
+            parameters: preset_parameters(&self.script),
+            counter_preset_id: None,
+            custom: true,
+        }
+    }
+}
+
+/// Локальное состояние окна справочника команд.
+#[derive(Debug, Default)]
+pub struct HallHandbookState {
+    pub search: String,
+    pub selected_id: Option<String>,
+    pub params: BTreeMap<String, String>,
+    pub editor: Option<PresetEditorState>,
+}
+
+impl HallHandbookState {
+    fn select(&mut self, preset: &PresetInfo) {
+        if self.selected_id.as_deref() != Some(preset.id.as_str()) {
+            self.selected_id = Some(preset.id.clone());
+            self.params = preset
+                .parameters
+                .iter()
+                .map(|name| (name.clone(), String::new()))
+                .collect();
+        }
+    }
+}
+
+/// Действие, которое нужно выполнить приложению после отрисовки справочника.
+#[derive(Debug)]
+pub enum HallHandbookAction {
+    None,
+    RunSelected(HallPresetExecution),
+    Copy(String),
+    Save(PresetInfo),
+    Delete(String),
+}
+
+fn uuid_like_id(name: &str) -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or_default();
+    let stem: String = name
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .map(|ch| ch.to_ascii_lowercase())
+        .collect();
+    format!(
+        "{}-{nanos:x}",
+        if stem.is_empty() { "preset" } else { &stem }
+    )
+}
+
+fn preset_parameters(script: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut rest = script;
+    while let Some(start) = rest.find('{') {
+        rest = &rest[start + 1..];
+        if let Some(end) = rest.find('}') {
+            let name = rest[..end].trim();
+            if !name.is_empty()
+                && name
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+                && !names.iter().any(|existing| existing == name)
+            {
+                names.push(name.to_string());
+            }
+            rest = &rest[end + 1..];
+        } else {
+            break;
+        }
+    }
+    names
+}
+
+fn escape_preset_parameter(shell: PresetShell, value: &str) -> String {
+    let single_line = value.replace(['\r', '\n'], " ");
+    match shell {
+        PresetShell::Cmd => single_line.replace('%', "%%").replace('"', "\"\""),
+        PresetShell::PowerShell => single_line.replace('\'', "''"),
+    }
+}
+
+fn render_preset_script(
+    script: &str,
+    shell: PresetShell,
+    params: &BTreeMap<String, String>,
+) -> String {
+    let mut rendered = script.to_string();
+    for (name, value) in params {
+        rendered = rendered.replace(
+            &format!("{{{name}}}"),
+            &escape_preset_parameter(shell, value),
+        );
+    }
+    rendered
+}
+
+/// Тело окна справочника команд: категории, параметры, предпросмотр и действия.
+pub fn hall_handbook_ui(
+    ui: &mut egui::Ui,
+    state: &mut HallHandbookState,
+    presets: &[PresetInfo],
+    selected_agents: &HashSet<String>,
+) -> HallHandbookAction {
+    let mut action = HallHandbookAction::None;
+
+    ui.horizontal(|ui| {
+        ui.label("Поиск:");
+        ui.add(egui::TextEdit::singleline(&mut state.search).desired_width(220.0));
+        ui.separator();
+        if ui.button("Новый пресет").clicked() {
+            state.editor = Some(PresetEditorState::new());
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(format!("Выбрано агентов: {}", selected_agents.len()));
+        });
+    });
+    ui.separator();
+
+    let query = state.search.trim().to_lowercase();
+    let filtered: Vec<&PresetInfo> = presets
+        .iter()
+        .filter(|preset| {
+            query.is_empty()
+                || preset.name.to_lowercase().contains(&query)
+                || preset.category.to_lowercase().contains(&query)
+                || preset.description.to_lowercase().contains(&query)
+        })
+        .collect();
+    if state.selected_id.is_none() {
+        if let Some(first) = filtered.first() {
+            state.select(first);
+        }
+    }
+    let selected = filtered
+        .iter()
+        .find(|preset| Some(preset.id.as_str()) == state.selected_id.as_deref())
+        .copied()
+        .or_else(|| filtered.first().copied());
+    if let Some(preset) = selected {
+        state.select(preset);
+    }
+
+    let categories_height = ui.available_height();
+    ui.horizontal(|ui| {
+        ui.allocate_ui_with_layout(
+            Vec2::new(
+                (ui.available_width() * 0.38).clamp(240.0, 360.0),
+                categories_height,
+            ),
+            egui::Layout::top_down(egui::Align::LEFT),
+            |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("handbook-list")
+                    .show(ui, |ui| {
+                        let mut by_category: BTreeMap<&str, Vec<&PresetInfo>> = BTreeMap::new();
+                        for preset in &filtered {
+                            by_category
+                                .entry(preset.category.as_str())
+                                .or_default()
+                                .push(*preset);
+                        }
+                        for (category, items) in by_category {
+                            ui.add_space(6.0);
+                            ui.label(RichText::new(category).strong());
+                            for preset in items {
+                                let selected_row =
+                                    Some(preset.id.as_str()) == state.selected_id.as_deref();
+                                let text = if preset.custom {
+                                    format!("{}  •", preset.name)
+                                } else {
+                                    preset.name.clone()
+                                };
+                                if ui.selectable_label(selected_row, text).clicked() {
+                                    state.select(preset);
+                                }
+                                ui.add_space(2.0);
+                            }
+                        }
+                    });
+            },
+        );
+        ui.separator();
+        ui.vertical(|ui| {
+            egui::ScrollArea::vertical()
+                .id_salt("handbook-details")
+                .show(ui, |ui| {
+                    if let Some(preset) = selected {
+                        ui.heading(&preset.name);
+                        if preset.dangerous {
+                            ui.colored_label(Color32::from_rgb(255, 140, 80), "Опасный пресет");
+                        }
+                        ui.label(RichText::new(&preset.description).small());
+                        ui.add_space(8.0);
+
+                        if preset.parameters.is_empty() {
+                            ui.label("Параметры не требуются");
+                        } else {
+                            ui.label("Параметры:");
+                            egui::Grid::new("handbook-params")
+                                .num_columns(2)
+                                .show(ui, |ui| {
+                                    for name in &preset.parameters {
+                                        ui.label(format!("{{{name}}}"));
+                                        let value = state.params.entry(name.clone()).or_default();
+                                        ui.add(
+                                            egui::TextEdit::singleline(value).desired_width(320.0),
+                                        );
+                                        ui.end_row();
+                                    }
+                                });
+                        }
+                        ui.add_space(8.0);
+
+                        let rendered =
+                            render_preset_script(&preset.script, preset.shell, &state.params);
+                        ui.label("Предпросмотр скрипта:");
+                        egui::ScrollArea::both()
+                            .id_salt("handbook-preview")
+                            .max_height(220.0)
+                            .show(ui, |ui| {
+                                ui.monospace(&rendered);
+                            });
+                        ui.add_space(8.0);
+
+                        ui.horizontal_wrapped(|ui| {
+                            if ui
+                                .add_enabled(
+                                    !selected_agents.is_empty(),
+                                    egui::Button::new("Выполнить на выбранных"),
+                                )
+                                .clicked()
+                            {
+                                action = HallHandbookAction::RunSelected(HallPresetExecution {
+                                    preset_id: preset.id.clone(),
+                                    custom_script: Some(rendered.clone()),
+                                    custom_shell: Some(preset.shell),
+                                });
+                            }
+                            if ui.button("Скопировать").clicked() {
+                                action = HallHandbookAction::Copy(rendered.clone());
+                            }
+                            if let Some(counter_id) = &preset.counter_preset_id {
+                                if let Some(counter) =
+                                    presets.iter().find(|item| &item.id == counter_id)
+                                {
+                                    if ui.button(format!("Обратное: {}", counter.name)).clicked()
+                                    {
+                                        let mut counter_params = BTreeMap::new();
+                                        for name in &counter.parameters {
+                                            counter_params.insert(
+                                                name.clone(),
+                                                state.params.get(name).cloned().unwrap_or_default(),
+                                            );
+                                        }
+                                        action =
+                                            HallHandbookAction::RunSelected(HallPresetExecution {
+                                                preset_id: counter.id.clone(),
+                                                custom_script: Some(render_preset_script(
+                                                    &counter.script,
+                                                    counter.shell,
+                                                    &counter_params,
+                                                )),
+                                                custom_shell: Some(counter.shell),
+                                            });
+                                    }
+                                }
+                            }
+                        });
+                        if preset.custom {
+                            ui.horizontal(|ui| {
+                                if ui.button("Изменить").clicked() {
+                                    state.editor = Some(PresetEditorState::from_preset(preset));
+                                }
+                                if ui.button("Удалить").clicked() {
+                                    action = HallHandbookAction::Delete(preset.id.clone());
+                                }
+                            });
+                        }
+                    } else {
+                        ui.centered_and_justified(|ui| {
+                            ui.label("Нет пресетов по фильтру");
+                        });
+                    }
+                });
+        });
+    });
+
+    let mut close_editor = false;
+    if let Some(editor) = &mut state.editor {
+        ui.separator();
+        ui.heading(if editor.preset_id.is_some() {
+            "Изменить пресет"
+        } else {
+            "Новый пресет"
+        });
+        egui::Grid::new("preset-editor")
+            .num_columns(2)
+            .show(ui, |ui| {
+                ui.label("Категория");
+                ui.text_edit_singleline(&mut editor.category);
+                ui.end_row();
+                ui.label("Название");
+                ui.text_edit_singleline(&mut editor.name);
+                ui.end_row();
+                ui.label("Описание");
+                ui.text_edit_singleline(&mut editor.description);
+                ui.end_row();
+                ui.label("Shell");
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut editor.shell, PresetShell::Cmd, "CMD");
+                    ui.selectable_value(&mut editor.shell, PresetShell::PowerShell, "PowerShell");
+                });
+                ui.end_row();
+                ui.label("Опасный");
+                ui.checkbox(&mut editor.dangerous, "");
+                ui.end_row();
+            });
+        ui.add(
+            egui::TextEdit::multiline(&mut editor.script)
+                .font(egui::TextStyle::Monospace)
+                .desired_rows(8)
+                .desired_width(f32::INFINITY),
+        );
+        if let Some(error) = &editor.error {
+            ui.colored_label(Color32::RED, error);
+        }
+        ui.horizontal(|ui| {
+            if ui.button("Сохранить").clicked() {
+                match editor.validate() {
+                    Ok(()) => action = HallHandbookAction::Save(editor.to_preset()),
+                    Err(error) => editor.error = Some(error),
+                }
+            }
+            if ui.button("Отмена").clicked() {
+                close_editor = true;
+            }
+        });
+    }
+    if close_editor || matches!(action, HallHandbookAction::Save(_)) {
+        state.editor = None;
+    }
+
+    action
+}
+
+/// Все имена `{param}` в scripts, отсортированные для стабильного UI.
+pub fn preset_parameter_names(script: &str) -> Vec<String> {
+    let mut names = preset_parameters(script);
+    names.sort();
+    names
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1004,5 +1441,27 @@ mod tests {
     fn ellipsize_is_multibyte_safe() {
         assert_eq!(ellipsize("Привет", 4), "При…");
         assert_eq!(ellipsize("abc", 4), "abc");
+    }
+
+    #[test]
+    fn preset_parameters_are_unique_and_sorted() {
+        assert_eq!(
+            preset_parameter_names("run {service_name} then {domain} and {service_name}"),
+            vec!["domain", "service_name"]
+        );
+    }
+
+    #[test]
+    fn preset_rendering_escapes_shell_parameters() {
+        let mut params = BTreeMap::new();
+        params.insert("process_name".to_string(), "a%b \"x\"\ncalc".to_string());
+        let cmd =
+            render_preset_script("taskkill /IM \"{process_name}\"", PresetShell::Cmd, &params);
+        assert_eq!(cmd, "taskkill /IM \"a%%b \"\"x\"\" calc\"");
+
+        params.insert("domain".to_string(), "bad'example\r\nwhoami".to_string());
+        let powershell =
+            render_preset_script("$domain = '{domain}'", PresetShell::PowerShell, &params);
+        assert_eq!(powershell, "$domain = 'bad''example  whoami'");
     }
 }

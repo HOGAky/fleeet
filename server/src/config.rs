@@ -20,6 +20,8 @@ pub struct ServerConfig {
     pub wol: WolSection,
     #[serde(default)]
     pub rdp: RdpSection,
+    #[serde(default)]
+    pub custom_presets: Vec<CustomPresetSection>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -127,6 +129,18 @@ pub struct RdpSection {
     pub saved_hosts: Vec<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CustomPresetSection {
+    pub id: String,
+    pub category: String,
+    pub name: String,
+    pub description: String,
+    pub shell: fleetcontrol_shared::PresetShell,
+    #[serde(default)]
+    pub dangerous: bool,
+    pub script: String,
+}
+
 fn default_true() -> bool {
     true
 }
@@ -226,6 +240,7 @@ impl Default for ServerConfig {
             },
             wol: WolSection::default(),
             rdp: RdpSection::default(),
+            custom_presets: Vec::new(),
         }
     }
 }
@@ -345,6 +360,26 @@ pub fn update_rdp(path: &Path, rdp: &RdpSection) -> Result<()> {
     table.insert(
         "rdp".to_string(),
         toml::Value::try_from(rdp).context("serialize rdp section")?,
+    );
+    let serialized = toml::to_string_pretty(&value).context("serialize config")?;
+    let temp_path = path.with_extension("toml.tmp");
+    fs::write(&temp_path, &serialized).with_context(|| format!("write {}", temp_path.display()))?;
+    fs::rename(&temp_path, path)
+        .with_context(|| format!("replace {} with updated config", path.display()))?;
+    crate::tls::restrict_file_acl(path);
+    Ok(())
+}
+
+pub fn update_custom_presets(path: &Path, presets: &[CustomPresetSection]) -> Result<()> {
+    let text = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+    let mut value: toml::Value =
+        toml::from_str(&text).with_context(|| format!("parse {}", path.display()))?;
+    let table = value
+        .as_table_mut()
+        .context("server config is not a toml table")?;
+    table.insert(
+        "custom_presets".to_string(),
+        toml::Value::try_from(presets).context("serialize custom presets")?,
     );
     let serialized = toml::to_string_pretty(&value).context("serialize config")?;
     let temp_path = path.with_extension("toml.tmp");

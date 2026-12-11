@@ -18,7 +18,7 @@ use tokio::time::{timeout, Duration};
 use tokio_util::codec::{FramedRead, LinesCodec, LinesCodecError};
 use uuid::Uuid;
 
-use crate::config::ServerConfig;
+use crate::config::{CustomPresetSection, ServerConfig};
 use crate::journal::Journal;
 use crate::opnet::{ActiveOperatorSession, OperatorBus};
 use crate::registry::{AgentRecord, AgentStatus, Registry};
@@ -59,6 +59,7 @@ pub struct NetworkState {
     pub scan_state: crate::discovery::SharedScan,
     pub deploy_state: crate::deploy::SharedDeploy,
     pub installer_share: Arc<std::sync::Mutex<Option<InstallerShareHandle>>>,
+    pub custom_presets: Arc<std::sync::RwLock<Vec<CustomPresetSection>>>,
     pending_shadow: Arc<DashMap<String, oneshot::Sender<std::result::Result<u32, String>>>>,
     registration_attempts: Arc<DashMap<String, (u32, std::time::Instant)>>,
     // Pending-ротации (agent_id -> хеш нового токена) хранятся в SQLite через
@@ -89,6 +90,7 @@ impl NetworkState {
         let install_key = Arc::new(std::sync::RwLock::new(config.security.install_key.clone()));
         let operator_enabled_initial = config.operator.enabled;
         let (operator_enabled_tx, _) = watch::channel(operator_enabled_initial);
+        let custom_presets = config.custom_presets.clone();
         Self {
             config,
             config_path,
@@ -113,6 +115,7 @@ impl NetworkState {
             scan_state: Default::default(),
             deploy_state: Default::default(),
             installer_share: Arc::new(std::sync::Mutex::new(None)),
+            custom_presets: Arc::new(std::sync::RwLock::new(custom_presets)),
             pending_shadow: Arc::new(DashMap::new()),
             registration_attempts: Arc::new(DashMap::new()),
         }

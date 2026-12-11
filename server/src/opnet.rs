@@ -395,7 +395,13 @@ pub fn build_operator_snapshot(
         scan,
         deploy,
         operators,
-        presets: crate::presets::preset_infos(),
+        presets: crate::presets::preset_infos(
+            &state
+                .custom_presets
+                .read()
+                .map(|presets| presets.clone())
+                .unwrap_or_default(),
+        ),
         hall_layout: crate::net::hall_layout(state),
     };
     let msg = OperatorMessage::OperatorSnapshot {
@@ -1247,21 +1253,25 @@ async fn dispatch_command(
             timeout_sec,
         } => {
             let script_result: Result<String> = (|| {
+                let custom_presets = state
+                    .custom_presets
+                    .read()
+                    .map(|presets| presets.clone())
+                    .unwrap_or_default();
                 if let Some(custom) = custom_script {
                     let shell = custom_shell.unwrap_or_else(|| {
-                        crate::presets::preset_infos()
-                            .into_iter()
-                            .find(|p| p.id == preset_id)
+                        crate::presets::preset_by_id(&custom_presets, &preset_id)
                             .map(|p| p.shell)
                             .unwrap_or(fleetcontrol_shared::PresetShell::Cmd)
                     });
                     Ok(crate::presets::wrap_custom_script(shell, &custom))
                 } else {
-                    let preset = crate::presets::presets()
-                        .into_iter()
-                        .find(|p| p.id == preset_id)
+                    let preset = crate::presets::preset_by_id(&custom_presets, &preset_id)
                         .with_context(|| format!("Пресет '{preset_id}' не найден"))?;
-                    Ok(crate::presets::wrap_script(&preset))
+                    Ok(crate::presets::wrap_custom_script(
+                        preset.shell,
+                        &preset.script,
+                    ))
                 }
             })();
             let script = match script_result {
@@ -1625,10 +1635,96 @@ async fn dispatch_command(
         OperatorCommand::GetPresets { request_id } => (
             vec![OperatorMessage::PresetsResponse {
                 request_id,
-                presets: crate::presets::preset_infos(),
+                presets: crate::presets::preset_infos(
+                    &state
+                        .custom_presets
+                        .read()
+                        .map(|presets| presets.clone())
+                        .unwrap_or_default(),
+                ),
             }],
             None,
         ),
+        OperatorCommand::PresetSave { request_id, preset } => {
+            let result = (|| -> Result<()> {
+                let section = crate::config::CustomPresetSection {
+                    id: preset.id,
+                    category: preset.category,
+                    name: preset.name,
+                    description: preset.description,
+                    shell: preset.shell,
+                    dangerous: preset.dangerous,
+                    script: preset.script,
+                };
+                let mut presets = state
+                    .custom_presets
+                    .read()
+                    .map(|items| items.clone())
+                    .unwrap_or_default();
+                if let Some(existing) = presets.iter_mut().find(|item| item.id == section.id) {
+                    *existing = section;
+                } else {
+                    presets.push(section);
+                }
+                crate::config::update_custom_presets(&state.config_path, &presets)?;
+                if let Ok(mut guard) = state.custom_presets.write() {
+                    *guard = presets;
+                }
+                Ok(())
+            })();
+            let presets = crate::presets::preset_infos(
+                &state
+                    .custom_presets
+                    .read()
+                    .map(|presets| presets.clone())
+                    .unwrap_or_default(),
+            );
+            (
+                vec![
+                    ack_from_result(request_id.clone(), result, None),
+                    OperatorMessage::PresetsResponse {
+                        request_id: format!("{request_id}-presets"),
+                        presets,
+                    },
+                ],
+                None,
+            )
+        }
+        OperatorCommand::PresetDelete {
+            request_id,
+            preset_id,
+        } => {
+            let result = (|| -> Result<()> {
+                let mut presets = state
+                    .custom_presets
+                    .read()
+                    .map(|items| items.clone())
+                    .unwrap_or_default();
+                presets.retain(|preset| preset.id != preset_id);
+                crate::config::update_custom_presets(&state.config_path, &presets)?;
+                if let Ok(mut guard) = state.custom_presets.write() {
+                    *guard = presets;
+                }
+                Ok(())
+            })();
+            let presets = crate::presets::preset_infos(
+                &state
+                    .custom_presets
+                    .read()
+                    .map(|presets| presets.clone())
+                    .unwrap_or_default(),
+            );
+            (
+                vec![
+                    ack_from_result(request_id.clone(), result, None),
+                    OperatorMessage::PresetsResponse {
+                        request_id: format!("{request_id}-presets"),
+                        presets,
+                    },
+                ],
+                None,
+            )
+        }
         OperatorCommand::RotateInstallKey { request_id } => {
             let new_key = fleetcontrol_shared::generate_install_key();
             let res = crate::config::update_install_key(&state.config_path, &new_key);
