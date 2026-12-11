@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use chrono::Utc;
 use dashmap::DashMap;
 use fleetcontrol_shared::{
-    InstallerShareInfo, Message, OperatorEvent, TaskStatus, DEFAULT_OPERATION_ORIGIN,
+    HallLayout, InstallerShareInfo, Message, OperatorEvent, TaskStatus, DEFAULT_OPERATION_ORIGIN,
     PROTOCOL_VERSION,
 };
 use futures_util::StreamExt;
@@ -141,6 +141,21 @@ impl NetworkState {
         });
     }
 
+    pub fn emit_hall_layout(&self, hall_layout: HallLayout) {
+        let seq = self.operator_bus.next_seq();
+        self.operator_bus
+            .publish(OperatorEvent::ServerConfigChanged {
+                seq,
+                operator_enabled: self.operator_enabled.load(Ordering::Relaxed),
+                install_key: self
+                    .install_key
+                    .read()
+                    .map(|key| key.clone())
+                    .unwrap_or_default(),
+                hall_layout: Some(hall_layout),
+            });
+    }
+
     pub fn emit_transfer_update(&self, progress: TransferProgress) {
         let seq = self.operator_bus.next_seq();
         self.operator_bus
@@ -229,6 +244,7 @@ impl NetworkState {
                 seq,
                 operator_enabled: self.operator_enabled.load(Ordering::Relaxed),
                 install_key,
+                hall_layout: None,
             });
     }
 
@@ -2284,6 +2300,109 @@ pub fn set_display_name_with_origin(
         } else {
             format!("ПК подписан как «{}»", display_name.trim())
         },
+        origin: origin.to_string(),
+    });
+    Ok(())
+}
+
+pub fn hall_layout(state: &NetworkState) -> HallLayout {
+    state.registry.get_hall_config().unwrap_or_default()
+}
+
+pub fn set_hall_config(state: &NetworkState, layout: &HallLayout) -> Result<()> {
+    set_hall_config_with_origin(state, layout, DEFAULT_OPERATION_ORIGIN)
+}
+
+pub fn set_hall_config_with_origin(
+    state: &NetworkState,
+    layout: &HallLayout,
+    origin: &str,
+) -> Result<()> {
+    let layout = layout.sanitized();
+    state.registry.set_hall_config(&layout)?;
+    state.emit_hall_layout(layout.clone());
+    state.record_operation(OperationEntry {
+        timestamp: Utc::now(),
+        operation_type: "hall_layout".into(),
+        agent_id: "server".into(),
+        task_id: format!("hall-layout-{}", Uuid::new_v4()),
+        file_name: String::new(),
+        status: TaskStatus::Completed,
+        exit_code: None,
+        stdout: String::new(),
+        stderr: String::new(),
+        error: None,
+        details: format!(
+            "Карта зала обновлена: {}×{}, зон: {}",
+            layout.columns,
+            layout.rows,
+            layout.zones.len()
+        ),
+        origin: origin.to_string(),
+    });
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn set_agent_hall_layout(
+    state: &NetworkState,
+    agent_id: &str,
+    display_number: Option<&str>,
+    zone_name: Option<&str>,
+    grid_x: Option<i32>,
+    grid_y: Option<i32>,
+    notes: Option<&str>,
+) -> Result<()> {
+    set_agent_hall_layout_with_origin(
+        state,
+        agent_id,
+        display_number,
+        zone_name,
+        grid_x,
+        grid_y,
+        notes,
+        DEFAULT_OPERATION_ORIGIN,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn set_agent_hall_layout_with_origin(
+    state: &NetworkState,
+    agent_id: &str,
+    display_number: Option<&str>,
+    zone_name: Option<&str>,
+    grid_x: Option<i32>,
+    grid_y: Option<i32>,
+    notes: Option<&str>,
+    origin: &str,
+) -> Result<()> {
+    state
+        .registry
+        .set_hall_layout(agent_id, display_number, zone_name, grid_x, grid_y, notes)?;
+    if let Some(record) = state.registry.get(agent_id) {
+        if let Ok(mut ui) = state.ui.write() {
+            if let Some(agent) = ui.agents.get_mut(agent_id) {
+                agent.display_number = record.display_number;
+                agent.zone_name = record.zone_name;
+                agent.grid_x = record.grid_x;
+                agent.grid_y = record.grid_y;
+                agent.notes = record.notes;
+            }
+        }
+    }
+    state.emit_agent_by_id(agent_id);
+    state.record_operation(OperationEntry {
+        timestamp: Utc::now(),
+        operation_type: "hall_tile".into(),
+        agent_id: agent_id.to_string(),
+        task_id: format!("hall-tile-{}", Uuid::new_v4()),
+        file_name: String::new(),
+        status: TaskStatus::Completed,
+        exit_code: None,
+        stdout: String::new(),
+        stderr: String::new(),
+        error: None,
+        details: format!("Плитка ПК {agent_id} обновлена на карте зала"),
         origin: origin.to_string(),
     });
     Ok(())

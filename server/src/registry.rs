@@ -1,7 +1,8 @@
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 pub use fleetcontrol_shared::AgentStatus;
-use rusqlite::{params, Connection};
+use fleetcontrol_shared::{HallLayout, HallZone};
+use rusqlite::{params, Connection, OptionalExtension};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
@@ -80,6 +81,19 @@ impl Registry {
                 created_at TEXT NOT NULL,
                 last_seen TEXT,
                 revoked INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS hall_layout (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                columns INTEGER NOT NULL DEFAULT 8,
+                rows INTEGER NOT NULL DEFAULT 4
+            );
+            CREATE TABLE IF NOT EXISTS hall_zones (
+                zone_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                grid_x INTEGER NOT NULL,
+                grid_y INTEGER NOT NULL,
+                columns INTEGER NOT NULL,
+                rows INTEGER NOT NULL
             );
             "#,
         )?;
@@ -247,7 +261,6 @@ impl Registry {
         Ok(())
     }
 
-    #[allow(dead_code)]
     pub fn set_hall_layout(
         &self,
         agent_id: &str,
@@ -260,6 +273,12 @@ impl Registry {
         let display_number = clean_optional_text(display_number, 32);
         let zone_name = clean_optional_text(zone_name, 64);
         let notes = clean_optional_text(notes, 256);
+        let (grid_x, grid_y) = match (grid_x, grid_y) {
+            (Some(x), Some(y)) if (0..256).contains(&x) && (0..256).contains(&y) => {
+                (Some(x), Some(y))
+            }
+            _ => (None, None),
+        };
         let connection = self
             .connection
             .lock()
@@ -272,6 +291,84 @@ impl Registry {
             .context("update agent hall layout")?;
         if affected == 0 {
             anyhow::bail!("agent {agent_id} not found in registry");
+        }
+        Ok(())
+    }
+
+    pub fn get_hall_config(&self) -> Result<HallLayout> {
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|_| anyhow::anyhow!("registry lock poisoned"))?;
+        let (columns, rows) = connection
+            .query_row(
+                "SELECT columns, rows FROM hall_layout WHERE id=1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?
+            .unwrap_or((8, 4));
+        let mut stmt = connection.prepare(
+            "SELECT name, grid_x, grid_y, columns, rows FROM hall_zones ORDER BY zone_id",
+        )?;
+        let zones = stmt
+            .query_map([], |row| {
+                Ok(HallZone {
+                    name: row.get(0)?,
+                    grid_x: row.get(1)?,
+                    grid_y: row.get(2)?,
+                    columns: row.get(3)?,
+                    rows: row.get(4)?,
+                })
+            })?
+            .flatten()
+            .collect();
+        Ok(HallLayout {
+            columns,
+            rows,
+            zones,
+        }
+        .sanitized())
+    }
+
+    pub fn set_hall_config(&self, layout: &HallLayout) -> Result<()> {
+        let layout = layout.sanitized();
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|_| anyhow::anyhow!("registry lock poisoned"))?;
+        connection
+            .execute_batch("BEGIN IMMEDIATE")
+            .context("begin hall layout transaction")?;
+        let result = (|| -> Result<()> {
+            connection.execute(
+                "INSERT INTO hall_layout(id, columns, rows) VALUES (1, ?1, ?2)
+                 ON CONFLICT(id) DO UPDATE SET columns=excluded.columns, rows=excluded.rows",
+                params![layout.columns, layout.rows],
+            )?;
+            connection.execute("DELETE FROM hall_zones", [])?;
+            let mut stmt = connection.prepare(
+                "INSERT INTO hall_zones(name, grid_x, grid_y, columns, rows) VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+            for zone in &layout.zones {
+                stmt.execute(params![
+                    zone.name,
+                    zone.grid_x,
+                    zone.grid_y,
+                    zone.columns,
+                    zone.rows
+                ])?;
+            }
+            Ok(())
+        })();
+        match result {
+            Ok(()) => connection
+                .execute_batch("COMMIT")
+                .context("commit hall layout transaction")?,
+            Err(error) => {
+                let _ = connection.execute_batch("ROLLBACK");
+                return Err(error);
+            }
         }
         Ok(())
     }
@@ -717,6 +814,44 @@ mod tests {
         assert_eq!(loaded.notes.as_deref(), Some("migration"));
         assert_eq!(loaded.active_session_id, Some(2));
         assert_eq!(loaded.os, "Windows 10 Pro");
+
+        drop(registry);
+        std::fs::remove_file(&path).ok();
+        std::fs::remove_file(path.with_extension("db-shm")).ok();
+        std::fs::remove_file(path.with_extension("db-wal")).ok();
+    }
+
+    #[test]
+    fn hall_config_roundtrip() {
+        let path = std::env::temp_dir().join(format!(
+            "fleetcontrol-hall-config-test-{}.db",
+            uuid::Uuid::new_v4()
+        ));
+        let registry = Registry::open(&path).unwrap();
+        assert_eq!(registry.get_hall_config().unwrap(), HallLayout::default());
+
+        let layout = HallLayout {
+            columns: 12,
+            rows: 5,
+            zones: vec![
+                HallZone {
+                    name: "Общий зал".into(),
+                    grid_x: 0,
+                    grid_y: 0,
+                    columns: 8,
+                    rows: 4,
+                },
+                HallZone {
+                    name: "VIP".into(),
+                    grid_x: 8,
+                    grid_y: 0,
+                    columns: 4,
+                    rows: 2,
+                },
+            ],
+        };
+        registry.set_hall_config(&layout).unwrap();
+        assert_eq!(registry.get_hall_config().unwrap(), layout);
 
         drop(registry);
         std::fs::remove_file(&path).ok();

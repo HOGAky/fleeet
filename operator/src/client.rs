@@ -278,11 +278,15 @@ impl RemoteServerState {
             OperatorEvent::ServerConfigChanged {
                 operator_enabled,
                 install_key,
+                hall_layout,
                 ..
             } => {
                 if let Some(info) = self.server_info.as_mut() {
                     info.operator_enabled = operator_enabled;
                     info.install_key = install_key;
+                    if let Some(hall_layout) = hall_layout {
+                        info.hall_layout = hall_layout;
+                    }
                 }
             }
         }

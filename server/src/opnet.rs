@@ -25,8 +25,8 @@ use crate::net::{
     approve_agent_with_origin, block_agent_with_origin, cancel_file_transfer, close_console,
     delete_console_logs, open_console_with_origin, reject_agent_with_origin,
     remove_agent_with_origin, revoke_agent_with_origin, rotate_agent_token_with_origin,
-    send_console_input, set_display_name_with_origin, unblock_agent_with_origin,
-    wake_agent_with_origin, NetworkState,
+    send_console_input, set_agent_hall_layout_with_origin, set_display_name_with_origin,
+    set_hall_config_with_origin, unblock_agent_with_origin, wake_agent_with_origin, NetworkState,
 };
 use crate::ops::{launch_bat_with_origin, send_file_to_targets_with_origin};
 use crate::state::ActiveOperatorUi;
@@ -396,6 +396,7 @@ pub fn build_operator_snapshot(
         deploy,
         operators,
         presets: crate::presets::preset_infos(),
+        hall_layout: crate::net::hall_layout(state),
     };
     let msg = OperatorMessage::OperatorSnapshot {
         agents,
@@ -1448,6 +1449,31 @@ async fn dispatch_command(
             display_name,
         } => {
             let res = set_display_name_with_origin(state, &agent_id, &display_name, origin);
+            (vec![ack_from_result(request_id, res, None)], None)
+        }
+        OperatorCommand::AgentSetHallLayout {
+            request_id,
+            agent_id,
+            display_number,
+            zone_name,
+            grid_x,
+            grid_y,
+            notes,
+        } => {
+            let res = set_agent_hall_layout_with_origin(
+                state,
+                &agent_id,
+                display_number.as_deref(),
+                zone_name.as_deref(),
+                grid_x,
+                grid_y,
+                notes.as_deref(),
+                origin,
+            );
+            (vec![ack_from_result(request_id, res, None)], None)
+        }
+        OperatorCommand::HallLayoutUpdate { request_id, layout } => {
+            let res = set_hall_config_with_origin(state, &layout, origin);
             (vec![ack_from_result(request_id, res, None)], None)
         }
         OperatorCommand::AgentWake {

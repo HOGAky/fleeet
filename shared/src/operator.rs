@@ -81,6 +81,72 @@ impl AgentState {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HallZone {
+    pub name: String,
+    pub grid_x: i32,
+    pub grid_y: i32,
+    pub columns: i32,
+    pub rows: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HallLayout {
+    #[serde(default = "default_hall_columns")]
+    pub columns: i32,
+    #[serde(default = "default_hall_rows")]
+    pub rows: i32,
+    #[serde(default)]
+    pub zones: Vec<HallZone>,
+}
+
+impl Default for HallLayout {
+    fn default() -> Self {
+        Self {
+            columns: default_hall_columns(),
+            rows: default_hall_rows(),
+            zones: Vec::new(),
+        }
+    }
+}
+
+impl HallLayout {
+    pub fn sanitized(&self) -> Self {
+        let columns = self.columns.clamp(1, 64);
+        let rows = self.rows.clamp(1, 32);
+        let zones = self
+            .zones
+            .iter()
+            .map(|zone| {
+                let grid_x = zone.grid_x.clamp(0, columns - 1);
+                let grid_y = zone.grid_y.clamp(0, rows - 1);
+                HallZone {
+                    name: zone.name.trim().chars().take(64).collect(),
+                    grid_x,
+                    grid_y,
+                    columns: zone.columns.clamp(1, columns - grid_x),
+                    rows: zone.rows.clamp(1, rows - grid_y),
+                }
+            })
+            .filter(|zone| !zone.name.is_empty())
+            .take(32)
+            .collect();
+        Self {
+            columns,
+            rows,
+            zones,
+        }
+    }
+}
+
+fn default_hall_columns() -> i32 {
+    8
+}
+
+fn default_hall_rows() -> i32 {
+    4
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OperationEntry {
     pub timestamp: DateTime<Utc>,
@@ -224,6 +290,8 @@ pub struct ServerInfo {
     pub deploy: DeployProgressInfo,
     pub operators: Vec<OperatorKeyInfo>,
     pub presets: Vec<PresetInfo>,
+    #[serde(default)]
+    pub hall_layout: HallLayout,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -304,6 +372,8 @@ pub enum OperatorEvent {
         seq: u64,
         operator_enabled: bool,
         install_key: String,
+        #[serde(default)]
+        hall_layout: Option<HallLayout>,
     },
 }
 
@@ -415,6 +485,19 @@ pub enum OperatorCommand {
         request_id: String,
         agent_id: AgentId,
         display_name: String,
+    },
+    AgentSetHallLayout {
+        request_id: String,
+        agent_id: AgentId,
+        display_number: Option<String>,
+        zone_name: Option<String>,
+        grid_x: Option<i32>,
+        grid_y: Option<i32>,
+        notes: Option<String>,
+    },
+    HallLayoutUpdate {
+        request_id: String,
+        layout: HallLayout,
     },
     AgentApprove {
         request_id: String,
@@ -652,6 +735,48 @@ mod tests {
         assert_eq!(decoded.grid_y, Some(3));
         assert_eq!(decoded.notes.as_deref(), Some("у окна"));
         assert_eq!(decoded.active_session_id, Some(7));
+    }
+
+    #[test]
+    fn hall_layout_defaults_and_command_roundtrip() {
+        let layout: HallLayout = serde_json::from_str("{}").unwrap();
+        assert_eq!((layout.columns, layout.rows), (8, 4));
+        assert!(layout.zones.is_empty());
+
+        let command = OperatorCommand::HallLayoutUpdate {
+            request_id: "req-2".into(),
+            layout: HallLayout {
+                columns: 12,
+                rows: 5,
+                zones: vec![HallZone {
+                    name: "VIP 1".into(),
+                    grid_x: 8,
+                    grid_y: 0,
+                    columns: 4,
+                    rows: 2,
+                }],
+            },
+        };
+        let encoded = serde_json::to_string(&OperatorMessage::Command { command }).unwrap();
+        let decoded = OperatorMessage::decode(&encoded).unwrap();
+        assert!(matches!(
+            decoded,
+            OperatorMessage::Command {
+                command: OperatorCommand::HallLayoutUpdate { .. }
+            }
+        ));
+
+        let old_event: OperatorEvent = serde_json::from_str(
+            r#"{"event":"server_config_changed","seq":7,"operator_enabled":true,"install_key":"key"}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            old_event,
+            OperatorEvent::ServerConfigChanged {
+                hall_layout: None,
+                ..
+            }
+        ));
     }
 
     #[test]

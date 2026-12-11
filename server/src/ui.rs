@@ -5,8 +5,11 @@ use std::sync::Arc;
 
 use chrono::Utc;
 use eframe::egui::{self, Color32, RichText, ScrollArea, TextEdit};
-use fleetcontrol_shared::TaskStatus;
-use fleetcontrol_ui_kit::{show_hall_map, view_mode_switcher, AgentViewMode, HallMapState};
+use fleetcontrol_shared::{HallLayout, TaskStatus};
+use fleetcontrol_ui_kit::{
+    show_hall_map, view_mode_switcher, AgentViewMode, HallMapOptions, HallMapState, HallTileEditor,
+    HallZoneEditor,
+};
 use sha2::{Digest, Sha256};
 use std::io::Read;
 use tokio::runtime::Runtime;
@@ -49,6 +52,10 @@ pub struct FleetControlApp {
     selected_agents: HashSet<String>,
     hall_view_mode: AgentViewMode,
     hall_map_state: HallMapState,
+    hall_edit_mode: bool,
+    hall_layout_draft: Option<HallLayout>,
+    hall_zone_draft: HallZoneEditor,
+    hall_tile_editor: Option<HallTileEditor>,
     target_mode: TargetMode,
     status_message: String,
 
@@ -126,6 +133,10 @@ impl FleetControlApp {
             selected_agents: HashSet::new(),
             hall_view_mode: AgentViewMode::Map,
             hall_map_state: HallMapState::default(),
+            hall_edit_mode: false,
+            hall_layout_draft: None,
+            hall_zone_draft: HallZoneEditor::default(),
+            hall_tile_editor: None,
             target_mode: TargetMode::Selected,
             status_message: String::new(),
             file_path: String::new(),
@@ -327,9 +338,24 @@ impl FleetControlApp {
             ui.separator();
         }
 
+        let current_hall_layout = crate::net::hall_layout(&self.network);
         ui.horizontal(|ui| {
             view_mode_switcher(ui, &mut self.hall_view_mode);
             ui.separator();
+            let edit_text = if self.hall_edit_mode {
+                "Завершить редактирование"
+            } else {
+                "Редактировать карту"
+            };
+            if ui.button(edit_text).clicked() {
+                self.hall_edit_mode = !self.hall_edit_mode;
+                self.hall_layout_draft = if self.hall_edit_mode {
+                    Some(current_hall_layout.clone())
+                } else {
+                    None
+                };
+                self.hall_tile_editor = None;
+            }
             if ui.button("Выбрать все онлайн").clicked() {
                 self.selected_agents = agents
                     .iter()
@@ -544,12 +570,184 @@ impl FleetControlApp {
                 });
             });
         } else {
-            let _ = show_hall_map(
+            if self.hall_edit_mode {
+                let selected_id = agents
+                    .iter()
+                    .find(|agent| self.selected_agents.contains(&agent.agent_id))
+                    .map(|agent| agent.agent_id.clone());
+                if self
+                    .hall_tile_editor
+                    .as_ref()
+                    .map(|editor| editor.agent_id.as_str())
+                    != selected_id.as_deref()
+                {
+                    self.hall_tile_editor = selected_id
+                        .as_deref()
+                        .and_then(|id| agents.iter().find(|agent| agent.agent_id == id))
+                        .map(HallTileEditor::from_agent);
+                }
+                self.hall_editor_panel(ui);
+            }
+            let effective_layout = if self.hall_edit_mode {
+                self.hall_layout_draft
+                    .get_or_insert_with(|| current_hall_layout.clone())
+            } else {
+                &current_hall_layout
+            };
+            let output = show_hall_map(
                 ui,
                 &agents,
                 &mut self.selected_agents,
                 &mut self.hall_map_state,
+                HallMapOptions {
+                    layout: effective_layout,
+                    edit_mode: self.hall_edit_mode,
+                },
             );
+            if let Some(moved) = output.move_agent {
+                if let Some(agent) = agents.iter().find(|agent| agent.agent_id == moved.agent_id) {
+                    match crate::net::set_agent_hall_layout(
+                        &self.network,
+                        &agent.agent_id,
+                        agent.display_number.as_deref(),
+                        agent.zone_name.as_deref(),
+                        Some(moved.grid_x),
+                        Some(moved.grid_y),
+                        agent.notes.as_deref(),
+                    ) {
+                        Ok(()) => {
+                            self.status_message = format!(
+                                "{} перемещён в ячейку {},{}",
+                                agent.agent_id, moved.grid_x, moved.grid_y
+                            );
+                        }
+                        Err(error) => {
+                            self.status_message =
+                                format!("Не удалось переместить {}: {error}", agent.agent_id);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn hall_editor_panel(&mut self, ui: &mut egui::Ui) {
+        let mut save_layout: Option<HallLayout> = None;
+        ui.group(|ui| {
+            ui.label(RichText::new("Конструктор карты зала").strong());
+            if let Some(draft) = self.hall_layout_draft.as_mut() {
+                ui.horizontal(|ui| {
+                    ui.label("Сетка:");
+                    ui.add(egui::DragValue::new(&mut draft.columns).range(1..=64));
+                    ui.label("×");
+                    ui.add(egui::DragValue::new(&mut draft.rows).range(1..=32));
+                    if ui.button("Сохранить карту").clicked() {
+                        save_layout = Some(draft.clone());
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Зона:");
+                    ui.add(
+                        TextEdit::singleline(&mut self.hall_zone_draft.name)
+                            .desired_width(110.0)
+                            .hint_text("VIP 1"),
+                    );
+                    ui.label("X");
+                    ui.add(
+                        egui::DragValue::new(&mut self.hall_zone_draft.grid_x)
+                            .range(0..=draft.columns - 1),
+                    );
+                    ui.label("Y");
+                    ui.add(
+                        egui::DragValue::new(&mut self.hall_zone_draft.grid_y)
+                            .range(0..=draft.rows - 1),
+                    );
+                    ui.label("Размер");
+                    ui.add(
+                        egui::DragValue::new(&mut self.hall_zone_draft.columns)
+                            .range(1..=draft.columns),
+                    );
+                    ui.label("×");
+                    ui.add(
+                        egui::DragValue::new(&mut self.hall_zone_draft.rows).range(1..=draft.rows),
+                    );
+                    if ui.button("Добавить").clicked() {
+                        if let Some(zone) = self.hall_zone_draft.to_zone() {
+                            draft.zones.push(zone);
+                            draft.zones = draft.sanitized().zones;
+                        }
+                    }
+                });
+                let mut remove_zone = None;
+                for (index, zone) in draft.zones.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        ui.label(format!(
+                            "{}: {},{} — {}×{}",
+                            zone.name, zone.grid_x, zone.grid_y, zone.columns, zone.rows
+                        ));
+                        if ui.small_button("Удалить").clicked() {
+                            remove_zone = Some(index);
+                        }
+                    });
+                }
+                if let Some(index) = remove_zone {
+                    draft.zones.remove(index);
+                }
+            }
+
+            ui.separator();
+            if let Some(editor) = self.hall_tile_editor.as_mut() {
+                ui.label(format!("Плитка: {}", editor.agent_id));
+                ui.horizontal(|ui| {
+                    ui.label("Номер");
+                    ui.add(TextEdit::singleline(&mut editor.display_number).desired_width(70.0));
+                    ui.label("Зона");
+                    ui.add(TextEdit::singleline(&mut editor.zone_name).desired_width(110.0));
+                });
+                ui.horizontal(|ui| {
+                    ui.label("X");
+                    ui.add(TextEdit::singleline(&mut editor.grid_x).desired_width(45.0));
+                    ui.label("Y");
+                    ui.add(TextEdit::singleline(&mut editor.grid_y).desired_width(45.0));
+                    ui.label("Заметка");
+                    ui.add(TextEdit::singleline(&mut editor.notes).desired_width(240.0));
+                });
+                if ui.button("Сохранить плитку").clicked() {
+                    match editor.grid_position() {
+                        Ok((grid_x, grid_y)) => {
+                            match crate::net::set_agent_hall_layout(
+                                &self.network,
+                                &editor.agent_id,
+                                Some(editor.display_number.trim()),
+                                Some(editor.zone_name.trim()),
+                                grid_x,
+                                grid_y,
+                                Some(editor.notes.trim()),
+                            ) {
+                                Ok(()) => {
+                                    self.status_message =
+                                        format!("Плитка {} сохранена", editor.agent_id)
+                                }
+                                Err(error) => {
+                                    self.status_message =
+                                        format!("Не удалось сохранить плитку: {error}")
+                                }
+                            }
+                        }
+                        Err(error) => self.status_message = error,
+                    }
+                }
+            } else {
+                ui.label("Выберите плитку ЛКМ, затем задайте номер, зону, координаты и заметку.");
+            }
+        });
+        if let Some(layout) = save_layout {
+            match crate::net::set_hall_config(&self.network, &layout) {
+                Ok(()) => self.status_message = "Карта зала сохранена".into(),
+                Err(error) => {
+                    self.status_message = format!("Не удалось сохранить карту зала: {error}")
+                }
+            }
         }
     }
 

@@ -3,10 +3,10 @@ pub mod tls_client;
 
 pub use operator::{
     default_operation_origin, AgentState, AgentStatus, ConsoleSessionState, DeployHostResult,
-    DeployProgressInfo, DiscoveredHostInfo, InstallerShareInfo, JournalFilter, OperationEntry,
-    OperatorCommand, OperatorEvent, OperatorKeyInfo, OperatorMessage, PresetInfo, PresetShell,
-    ScanProgressInfo, ServerInfo, TransferProgressState, DEFAULT_OPERATION_ORIGIN,
-    DEFAULT_OPERATOR_PORT, OPERATOR_PROTOCOL_VERSION,
+    DeployProgressInfo, DiscoveredHostInfo, HallLayout, HallZone, InstallerShareInfo,
+    JournalFilter, OperationEntry, OperatorCommand, OperatorEvent, OperatorKeyInfo,
+    OperatorMessage, PresetInfo, PresetShell, ScanProgressInfo, ServerInfo, TransferProgressState,
+    DEFAULT_OPERATION_ORIGIN, DEFAULT_OPERATOR_PORT, OPERATOR_PROTOCOL_VERSION,
 };
 
 use chrono::{DateTime, Utc};

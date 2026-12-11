@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
 use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
-use fleetcontrol_shared::{AgentState, AgentStatus};
+use fleetcontrol_shared::{AgentState, AgentStatus, HallLayout, HallZone};
 
 const TILE_WIDTH: f32 = 146.0;
 const TILE_HEIGHT: f32 = 96.0;
@@ -25,12 +25,105 @@ pub struct HallMapState {
     drag_start: Option<Pos2>,
     drag_current: Option<Pos2>,
     drag_additive: bool,
+    dragged_agent: Option<String>,
+}
+
+#[derive(Debug)]
+pub struct HallMapOptions<'a> {
+    pub layout: &'a HallLayout,
+    pub edit_mode: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct HallTileEditor {
+    pub agent_id: String,
+    pub display_number: String,
+    pub zone_name: String,
+    pub grid_x: String,
+    pub grid_y: String,
+    pub notes: String,
+}
+
+impl HallTileEditor {
+    pub fn from_agent(agent: &AgentState) -> Self {
+        Self {
+            agent_id: agent.agent_id.clone(),
+            display_number: agent.display_number.clone().unwrap_or_default(),
+            zone_name: agent.zone_name.clone().unwrap_or_default(),
+            grid_x: agent.grid_x.map(|x| x.to_string()).unwrap_or_default(),
+            grid_y: agent.grid_y.map(|y| y.to_string()).unwrap_or_default(),
+            notes: agent.notes.clone().unwrap_or_default(),
+        }
+    }
+
+    pub fn grid_position(&self) -> Result<(Option<i32>, Option<i32>), String> {
+        let x = self.grid_x.trim();
+        let y = self.grid_y.trim();
+        if x.is_empty() && y.is_empty() {
+            return Ok((None, None));
+        }
+        let x = x
+            .parse::<i32>()
+            .map_err(|_| "X должен быть целым числом".to_string())?;
+        let y = y
+            .parse::<i32>()
+            .map_err(|_| "Y должен быть целым числом".to_string())?;
+        if !(0..256).contains(&x) || !(0..256).contains(&y) {
+            return Err("X и Y должны быть в диапазоне 0..255".to_string());
+        }
+        Ok((Some(x), Some(y)))
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct HallZoneEditor {
+    pub name: String,
+    pub grid_x: i32,
+    pub grid_y: i32,
+    pub columns: i32,
+    pub rows: i32,
+}
+
+impl Default for HallZoneEditor {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            grid_x: 0,
+            grid_y: 0,
+            columns: 2,
+            rows: 1,
+        }
+    }
+}
+
+impl HallZoneEditor {
+    pub fn to_zone(&self) -> Option<HallZone> {
+        let name = self.name.trim();
+        if name.is_empty() {
+            return None;
+        }
+        Some(HallZone {
+            name: name.to_string(),
+            grid_x: self.grid_x,
+            grid_y: self.grid_y,
+            columns: self.columns,
+            rows: self.rows,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HallTileMove {
+    pub agent_id: String,
+    pub grid_x: i32,
+    pub grid_y: i32,
 }
 
 #[derive(Debug, Default)]
 pub struct HallMapOutput {
     pub context_agent: Option<String>,
     pub context_position: Option<Pos2>,
+    pub move_agent: Option<HallTileMove>,
 }
 
 #[derive(Debug, Clone)]
@@ -90,12 +183,24 @@ pub fn show_hall_map(
     agents: &[AgentState],
     selected: &mut HashSet<String>,
     state: &mut HallMapState,
+    options: HallMapOptions<'_>,
 ) -> HallMapOutput {
     let tiles = layout_hall_tiles(agents);
-    let max_x = tiles.iter().map(|tile| tile.grid_x).max().unwrap_or(3);
-    let max_y = tiles.iter().map(|tile| tile.grid_y).max().unwrap_or(1);
-    let columns = (max_x + 1).max(4);
-    let rows = (max_y + 1).max(2);
+    let layout = options.layout.sanitized();
+    let max_x = tiles
+        .iter()
+        .map(|tile| tile.grid_x)
+        .max()
+        .unwrap_or(layout.columns - 1)
+        .max(layout.columns - 1);
+    let max_y = tiles
+        .iter()
+        .map(|tile| tile.grid_y)
+        .max()
+        .unwrap_or(layout.rows - 1)
+        .max(layout.rows - 1);
+    let columns = (max_x + 1).max(1);
+    let rows = (max_y + 1).max(1);
     let required_width = map_width(columns);
     let required_height = map_height(rows);
 
@@ -120,6 +225,7 @@ pub fn show_hall_map(
             let canvas_rect = canvas.rect;
             painter.rect_filled(canvas_rect, 6.0, Color32::from_rgb(14, 18, 26));
 
+            paint_zones(&painter, canvas_rect, &layout.zones);
             paint_empty_grid(&painter, canvas_rect, columns, rows);
 
             if canvas.drag_started() {
@@ -138,14 +244,62 @@ pub fn show_hall_map(
             for tile in &tiles {
                 let rect = tile_rect(canvas_rect, tile.grid_x, tile.grid_y);
                 tile_rects.push((tile.agent.agent_id.clone(), rect));
+                let sense = if options.edit_mode {
+                    Sense::click_and_drag()
+                } else {
+                    Sense::click()
+                };
                 let response = ui.interact(
                     rect,
                     ui.id().with(("hall_tile", &tile.agent.agent_id)),
-                    Sense::click(),
+                    sense,
                 );
+                if options.edit_mode && response.drag_started() {
+                    state.dragged_agent = Some(tile.agent.agent_id.clone());
+                }
                 let is_selected = selected.contains(&tile.agent.agent_id);
                 paint_tile(&painter, rect, tile, is_selected, response.hovered());
                 let response = response.on_hover_text(tile_tooltip(tile.agent));
+
+                if options.edit_mode && response.dragged() {
+                    if let Some(pointer) = response.interact_pointer_pos() {
+                        if let Some((grid_x, grid_y)) =
+                            grid_cell_at(canvas_rect, pointer, layout.columns, layout.rows)
+                        {
+                            let target = tile_rect(canvas_rect, grid_x, grid_y);
+                            painter.rect_stroke(
+                                target,
+                                8.0,
+                                Stroke::new(2.0_f32, Color32::from_rgb(255, 220, 90)),
+                                StrokeKind::Inside,
+                            );
+                        }
+                    }
+                }
+                if options.edit_mode
+                    && response.drag_stopped()
+                    && state.dragged_agent.as_deref() == Some(tile.agent.agent_id.as_str())
+                {
+                    if let Some(pointer) = response.interact_pointer_pos() {
+                        if let Some((grid_x, grid_y)) =
+                            grid_cell_at(canvas_rect, pointer, layout.columns, layout.rows)
+                        {
+                            let occupied = tiles.iter().any(|other| {
+                                other.agent.agent_id != tile.agent.agent_id
+                                    && other.grid_x == grid_x
+                                    && other.grid_y == grid_y
+                            });
+                            if !occupied {
+                                output.move_agent = Some(HallTileMove {
+                                    agent_id: tile.agent.agent_id.clone(),
+                                    grid_x,
+                                    grid_y,
+                                });
+                            }
+                        }
+                    }
+                    state.dragged_agent = None;
+                }
 
                 if response.secondary_clicked() {
                     if !selected.contains(&tile.agent.agent_id) {
@@ -229,6 +383,52 @@ fn tile_rect(canvas: Rect, grid_x: i32, grid_y: i32) -> Rect {
     let x = canvas.min.x + MAP_PADDING + grid_x as f32 * (TILE_WIDTH + TILE_GAP);
     let y = canvas.min.y + MAP_PADDING + grid_y as f32 * (TILE_HEIGHT + TILE_GAP);
     Rect::from_min_size(egui::pos2(x, y), Vec2::new(TILE_WIDTH, TILE_HEIGHT))
+}
+
+fn zone_rect(canvas: Rect, zone: &HallZone) -> Rect {
+    let min = tile_rect(canvas, zone.grid_x, zone.grid_y).min;
+    let max = tile_rect(
+        canvas,
+        zone.grid_x + zone.columns - 1,
+        zone.grid_y + zone.rows - 1,
+    )
+    .max;
+    Rect::from_min_max(min, max).expand(TILE_GAP * 0.5)
+}
+
+fn paint_zones(painter: &egui::Painter, canvas: Rect, zones: &[HallZone]) {
+    for zone in zones {
+        let rect = zone_rect(canvas, zone);
+        painter.rect_filled(
+            rect,
+            10.0,
+            Color32::from_rgba_unmultiplied(54, 112, 156, 24),
+        );
+        painter.rect_stroke(
+            rect,
+            10.0,
+            Stroke::new(1.5_f32, Color32::from_rgb(67, 126, 170)),
+            StrokeKind::Inside,
+        );
+        painter.text(
+            rect.left_top() + Vec2::new(10.0, 12.0),
+            Align2::LEFT_CENTER,
+            ellipsize(&zone.name, 28),
+            FontId::proportional(13.0),
+            Color32::from_rgb(134, 199, 242),
+        );
+    }
+}
+
+fn grid_cell_at(canvas: Rect, pointer: Pos2, columns: i32, rows: i32) -> Option<(i32, i32)> {
+    let local = pointer - canvas.min - Vec2::new(MAP_PADDING, MAP_PADDING);
+    let x = (local.x / (TILE_WIDTH + TILE_GAP)).floor() as i32;
+    let y = (local.y / (TILE_HEIGHT + TILE_GAP)).floor() as i32;
+    if (0..columns).contains(&x) && (0..rows).contains(&y) {
+        Some((x, y))
+    } else {
+        None
+    }
 }
 
 fn paint_empty_grid(painter: &egui::Painter, canvas: Rect, columns: i32, rows: i32) {
@@ -492,6 +692,17 @@ mod tests {
             .map(|tile| (tile.grid_x, tile.grid_y))
             .collect();
         assert_eq!(positions.len(), 3);
+    }
+
+    #[test]
+    fn hall_tile_editor_parses_grid_pair() {
+        let mut editor = HallTileEditor::default();
+        assert_eq!(editor.grid_position().unwrap(), (None, None));
+        editor.grid_x = "2".into();
+        editor.grid_y = "3".into();
+        assert_eq!(editor.grid_position().unwrap(), (Some(2), Some(3)));
+        editor.grid_y = "bad".into();
+        assert!(editor.grid_position().is_err());
     }
 
     #[test]
