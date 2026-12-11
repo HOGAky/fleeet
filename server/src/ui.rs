@@ -7,8 +7,8 @@ use chrono::Utc;
 use eframe::egui::{self, Color32, RichText, ScrollArea, TextEdit};
 use fleetcontrol_shared::{HallLayout, TaskStatus};
 use fleetcontrol_ui_kit::{
-    show_hall_map, view_mode_switcher, AgentViewMode, HallMapOptions, HallMapState, HallTileEditor,
-    HallZoneEditor,
+    show_hall_map, view_mode_switcher, AgentViewMode, HallMapOptions, HallMapState, HallMenuAction,
+    HallTileEditor, HallZoneEditor,
 };
 use sha2::{Digest, Sha256};
 use std::io::Read;
@@ -56,6 +56,7 @@ pub struct FleetControlApp {
     hall_layout_draft: Option<HallLayout>,
     hall_zone_draft: HallZoneEditor,
     hall_tile_editor: Option<HallTileEditor>,
+    hall_power_confirm: Option<(HallMenuAction, Vec<String>)>,
     target_mode: TargetMode,
     status_message: String,
 
@@ -137,6 +138,7 @@ impl FleetControlApp {
             hall_layout_draft: None,
             hall_zone_draft: HallZoneEditor::default(),
             hall_tile_editor: None,
+            hall_power_confirm: None,
             target_mode: TargetMode::Selected,
             status_message: String::new(),
             file_path: String::new(),
@@ -604,6 +606,9 @@ impl FleetControlApp {
                     edit_mode: self.hall_edit_mode,
                 },
             );
+            if let Some(action) = output.menu_action {
+                self.handle_hall_menu_action(action, output.context_agent.as_deref(), &agents);
+            }
             if let Some(moved) = output.move_agent {
                 if let Some(agent) = agents.iter().find(|agent| agent.agent_id == moved.agent_id) {
                     match crate::net::set_agent_hall_layout(
@@ -628,6 +633,124 @@ impl FleetControlApp {
                     }
                 }
             }
+        }
+    }
+
+    fn hall_targets(&self) -> Vec<String> {
+        let mut targets: Vec<_> = self.selected_agents.iter().cloned().collect();
+        targets.sort();
+        targets
+    }
+
+    fn run_preset_by_id(&mut self, preset_id: &str, targets: Vec<String>) {
+        let Some(preset) = crate::presets::presets()
+            .into_iter()
+            .find(|preset| preset.id == preset_id)
+        else {
+            self.status_message = format!("Пресет {preset_id} не найден");
+            return;
+        };
+        self.run_preset(&preset, targets);
+    }
+
+    fn open_hall_consoles(&mut self, targets: Vec<String>) {
+        if targets.is_empty() {
+            return;
+        }
+        self.console_targets.extend(targets.iter().cloned());
+        self.tab = Tab::Console;
+        for target in targets {
+            let tx = self.console_tx.clone();
+            let network = self.network.clone();
+            let shell = self.console_shell.clone();
+            self.runtime.spawn(async move {
+                let result = open_console(network, target, shell)
+                    .await
+                    .map_err(|error| error.to_string());
+                let _ = tx.send(result);
+            });
+        }
+    }
+
+    fn handle_hall_menu_action(
+        &mut self,
+        action: HallMenuAction,
+        context_agent: Option<&str>,
+        agents: &[AgentUi],
+    ) {
+        let targets = self.hall_targets();
+        match action {
+            HallMenuAction::ShadowView | HallMenuAction::ShadowControl => {
+                self.status_message = "RDP Shadowing будет подключён следующей итерацией".into();
+            }
+            HallMenuAction::RemoteConsole => self.open_hall_consoles(targets),
+            HallMenuAction::OpenHandbook => self.tab = Tab::Bat,
+            HallMenuAction::SendFile => self.tab = Tab::Files,
+            HallMenuAction::RunBat => self.tab = Tab::Bat,
+            HallMenuAction::Wake => {
+                let mut errors = Vec::new();
+                for target in &targets {
+                    if let Err(error) = crate::net::wake_agent(&self.network, target) {
+                        errors.push(format!("{target}: {error}"));
+                    }
+                }
+                self.status_message = if errors.is_empty() {
+                    format!("WoL отправлен на {} ПК", targets.len())
+                } else {
+                    format!("WoL ошибки: {}", errors.join("; "))
+                };
+            }
+            HallMenuAction::Reboot | HallMenuAction::Shutdown => {
+                self.hall_power_confirm = Some((action, targets));
+            }
+            HallMenuAction::ConfigureTile => {
+                self.hall_edit_mode = true;
+                self.hall_layout_draft = Some(crate::net::hall_layout(&self.network));
+                self.hall_tile_editor = context_agent
+                    .and_then(|id| agents.iter().find(|agent| agent.agent_id == id))
+                    .map(HallTileEditor::from_agent);
+            }
+            _ => {
+                if let Some(preset_id) = action.preset_id() {
+                    self.run_preset_by_id(preset_id, targets);
+                }
+            }
+        }
+    }
+
+    fn hall_power_confirmation(&mut self, ctx: &egui::Context) {
+        let Some((action, targets)) = self.hall_power_confirm.clone() else {
+            return;
+        };
+        let title = match action {
+            HallMenuAction::Reboot => "Перезагрузить выбранные ПК?",
+            _ => "Выключить выбранные ПК?",
+        };
+        let mut confirmed = false;
+        let mut cancelled = false;
+        egui::Window::new(title)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.label(format!("Целей: {}", targets.len()));
+                ui.label("Действие выполнится немедленно.");
+                ui.horizontal(|ui| {
+                    if ui.button("Подтвердить").clicked() {
+                        confirmed = true;
+                    }
+                    if ui.button("Отмена").clicked() {
+                        cancelled = true;
+                    }
+                });
+            });
+        if confirmed {
+            if let Some(preset_id) = action.preset_id() {
+                self.run_preset_by_id(preset_id, targets);
+            }
+            self.hall_power_confirm = None;
+        } else if cancelled {
+            self.hall_power_confirm = None;
         }
     }
 
@@ -2299,6 +2422,7 @@ impl eframe::App for FleetControlApp {
             Tab::Journal => self.journal_tab(ui),
             Tab::Settings => self.settings_tab(ui),
         });
+        self.hall_power_confirmation(ctx);
         ctx.request_repaint_after(std::time::Duration::from_millis(100));
     }
 }

@@ -10,8 +10,8 @@ use fleetcontrol_shared::{
     PresetShell, RunBatAction, TaskStatus,
 };
 use fleetcontrol_ui_kit::{
-    show_hall_map, view_mode_switcher, AgentViewMode, HallMapOptions, HallMapState, HallTileEditor,
-    HallZoneEditor,
+    show_hall_map, view_mode_switcher, AgentViewMode, HallMapOptions, HallMapState, HallMenuAction,
+    HallTileEditor, HallZoneEditor,
 };
 use tokio::runtime::Runtime;
 use uuid::Uuid;
@@ -47,6 +47,7 @@ struct PerServerUi {
     hall_layout_draft: Option<HallLayout>,
     hall_zone_draft: HallZoneEditor,
     hall_tile_editor: Option<HallTileEditor>,
+    hall_power_confirm: Option<(HallMenuAction, Vec<String>)>,
     target_mode: TargetMode,
     alias_editing: Option<(String, String)>,
 
@@ -104,6 +105,7 @@ impl Default for PerServerUi {
             hall_layout_draft: None,
             hall_zone_draft: HallZoneEditor::default(),
             hall_tile_editor: None,
+            hall_power_confirm: None,
             target_mode: TargetMode::Selected,
             alias_editing: None,
             file_path: String::new(),
@@ -1108,6 +1110,7 @@ impl OperatorApp {
                 ),
             });
         });
+        render_hall_power_confirm(ctx, ui_state, &handle);
 
         if go_back {
             self.active_server_id = None;
@@ -1461,6 +1464,16 @@ fn render_computers_tab(
                 edit_mode: ui_state.hall_edit_mode,
             },
         );
+        if let Some(action) = output.menu_action {
+            handle_hall_menu_action(
+                ui_state,
+                handle,
+                action,
+                output.context_agent.as_deref(),
+                agents,
+                &current_hall_layout,
+            );
+        }
         if let Some(moved) = output.move_agent {
             if let Some(agent) = agents.iter().find(|agent| agent.agent_id == moved.agent_id) {
                 handle.send_command(OperatorCommand::AgentSetHallLayout {
@@ -1474,6 +1487,120 @@ fn render_computers_tab(
                 });
             }
         }
+    }
+}
+
+fn handle_hall_menu_action(
+    ui_state: &mut PerServerUi,
+    handle: &ServerConnectionHandle,
+    action: HallMenuAction,
+    context_agent: Option<&str>,
+    agents: &[AgentState],
+    current_hall_layout: &HallLayout,
+) {
+    let mut targets: Vec<String> = agents
+        .iter()
+        .filter(|agent| ui_state.selected_agents.contains(&agent.agent_id))
+        .map(|agent| agent.agent_id.clone())
+        .collect();
+    if targets.is_empty() {
+        if let Some(agent_id) = context_agent {
+            targets.push(agent_id.to_string());
+        }
+    }
+    match action {
+        HallMenuAction::ShadowView | HallMenuAction::ShadowControl => {}
+        HallMenuAction::RemoteConsole => {
+            if !targets.is_empty() {
+                ui_state.console_targets.extend(targets.iter().cloned());
+                ui_state.tab = ServerTab::Console;
+                handle.send_command(OperatorCommand::ConsoleOpen {
+                    request_id: new_req_id(),
+                    targets,
+                    shell: ui_state.console_shell.clone(),
+                });
+            }
+        }
+        HallMenuAction::OpenHandbook => ui_state.tab = ServerTab::Bat,
+        HallMenuAction::SendFile => ui_state.tab = ServerTab::Files,
+        HallMenuAction::RunBat => ui_state.tab = ServerTab::Bat,
+        HallMenuAction::Wake => {
+            for agent_id in targets {
+                handle.send_command(OperatorCommand::AgentWake {
+                    request_id: new_req_id(),
+                    agent_id,
+                });
+            }
+        }
+        HallMenuAction::Reboot | HallMenuAction::Shutdown => {
+            ui_state.hall_power_confirm = Some((action, targets));
+        }
+        HallMenuAction::ConfigureTile => {
+            ui_state.hall_edit_mode = true;
+            ui_state.hall_layout_draft = Some(current_hall_layout.clone());
+            ui_state.hall_tile_editor = context_agent
+                .and_then(|id| agents.iter().find(|agent| agent.agent_id == id))
+                .map(HallTileEditor::from_agent);
+        }
+        _ => {
+            if let Some(preset_id) = action.preset_id() {
+                handle.send_command(OperatorCommand::RunPreset {
+                    request_id: new_req_id(),
+                    targets,
+                    preset_id: preset_id.to_string(),
+                    custom_script: None,
+                    custom_shell: None,
+                    timeout_sec: ui_state.bat_timeout,
+                });
+            }
+        }
+    }
+}
+
+fn render_hall_power_confirm(
+    ctx: &egui::Context,
+    ui_state: &mut PerServerUi,
+    handle: &ServerConnectionHandle,
+) {
+    let Some((action, targets)) = ui_state.hall_power_confirm.clone() else {
+        return;
+    };
+    let title = match action {
+        HallMenuAction::Reboot => "Перезагрузить выбранные ПК?",
+        _ => "Выключить выбранные ПК?",
+    };
+    let mut confirmed = false;
+    let mut cancelled = false;
+    egui::Window::new(title)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+        .show(ctx, |ui| {
+            ui.label(format!("Целей: {}", targets.len()));
+            ui.label("Действие выполнится немедленно.");
+            ui.horizontal(|ui| {
+                if ui.button("Подтвердить").clicked() {
+                    confirmed = true;
+                }
+                if ui.button("Отмена").clicked() {
+                    cancelled = true;
+                }
+            });
+        });
+    if confirmed {
+        if let Some(preset_id) = action.preset_id() {
+            handle.send_command(OperatorCommand::RunPreset {
+                request_id: new_req_id(),
+                targets,
+                preset_id: preset_id.to_string(),
+                custom_script: None,
+                custom_shell: None,
+                timeout_sec: ui_state.bat_timeout,
+            });
+        }
+        ui_state.hall_power_confirm = None;
+    } else if cancelled {
+        ui_state.hall_power_confirm = None;
     }
 }
 

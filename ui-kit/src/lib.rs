@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
+use egui::{Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2};
 use fleetcontrol_shared::{AgentState, AgentStatus, HallLayout, HallZone};
 
 const TILE_WIDTH: f32 = 146.0;
@@ -26,6 +26,7 @@ pub struct HallMapState {
     drag_current: Option<Pos2>,
     drag_additive: bool,
     dragged_agent: Option<String>,
+    context_agent: Option<String>,
 }
 
 #[derive(Debug)]
@@ -119,11 +120,48 @@ pub struct HallTileMove {
     pub grid_y: i32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HallMenuAction {
+    ShadowView,
+    ShadowControl,
+    RemoteConsole,
+    QuickUsbBlock,
+    QuickUsbAllow,
+    QuickUsbList,
+    QuickMute,
+    QuickUnmute,
+    QuickLock,
+    OpenHandbook,
+    SendFile,
+    RunBat,
+    Wake,
+    Reboot,
+    Shutdown,
+    ConfigureTile,
+}
+
+impl HallMenuAction {
+    pub fn preset_id(self) -> Option<&'static str> {
+        match self {
+            Self::QuickUsbBlock => Some("ctx-usb-block"),
+            Self::QuickUsbAllow => Some("ctx-usb-allow"),
+            Self::QuickUsbList => Some("ctx-usb-list"),
+            Self::QuickMute => Some("ctx-audio-mute"),
+            Self::QuickUnmute => Some("ctx-audio-unmute"),
+            Self::QuickLock => Some("ctx-lock-workstation"),
+            Self::Reboot => Some("ctx-power-reboot"),
+            Self::Shutdown => Some("ctx-power-shutdown"),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct HallMapOutput {
     pub context_agent: Option<String>,
     pub context_position: Option<Pos2>,
     pub move_agent: Option<HallTileMove>,
+    pub menu_action: Option<HallMenuAction>,
 }
 
 #[derive(Debug, Clone)]
@@ -260,6 +298,12 @@ pub fn show_hall_map(
                 let is_selected = selected.contains(&tile.agent.agent_id);
                 paint_tile(&painter, rect, tile, is_selected, response.hovered());
                 let response = response.on_hover_text(tile_tooltip(tile.agent));
+                response.context_menu(|ui| {
+                    if let Some(action) = render_hall_context_menu(ui, tile.agent) {
+                        output.menu_action = Some(action);
+                        ui.close_menu();
+                    }
+                });
 
                 if options.edit_mode && response.dragged() {
                     if let Some(pointer) = response.interact_pointer_pos() {
@@ -306,7 +350,8 @@ pub fn show_hall_map(
                         selected.clear();
                         selected.insert(tile.agent.agent_id.clone());
                     }
-                    output.context_agent = Some(tile.agent.agent_id.clone());
+                    state.context_agent = Some(tile.agent.agent_id.clone());
+                    output.context_agent = state.context_agent.clone();
                     output.context_position = response.interact_pointer_pos();
                 } else if response.clicked() {
                     let additive = ui.input(|input| input.modifiers.ctrl);
@@ -325,11 +370,14 @@ pub fn show_hall_map(
                 if let Some(pointer) = canvas.interact_pointer_pos() {
                     if !tile_rects.iter().any(|(_, rect)| rect.contains(pointer)) {
                         selected.clear();
+                        state.context_agent = None;
                     }
                 } else {
                     selected.clear();
+                    state.context_agent = None;
                 }
             }
+            output.context_agent = state.context_agent.clone();
 
             if canvas.drag_stopped() {
                 if let (Some(start), Some(end)) = (state.drag_start, state.drag_current) {
@@ -369,6 +417,121 @@ pub fn show_hall_map(
             output
         })
         .inner
+}
+
+pub fn render_hall_context_menu(ui: &mut egui::Ui, agent: &AgentState) -> Option<HallMenuAction> {
+    let mut action = None;
+    let interactive = agent.online && agent.status == AgentStatus::Active;
+    let shadow_supported = supports_rdp_shadowing(agent);
+    ui.label(RichText::new(agent.display_label()).strong());
+    ui.separator();
+    if ui
+        .add_enabled(
+            interactive && shadow_supported,
+            egui::Button::new("Экран: просмотр"),
+        )
+        .on_disabled_hover_text(if !shadow_supported {
+            "Windows Home не поддерживает RDP Shadowing"
+        } else {
+            "ПК должен быть онлайн"
+        })
+        .clicked()
+    {
+        action = Some(HallMenuAction::ShadowView);
+    }
+    if ui
+        .add_enabled(
+            interactive && shadow_supported,
+            egui::Button::new("Экран: управление"),
+        )
+        .on_disabled_hover_text(if !shadow_supported {
+            "Windows Home не поддерживает RDP Shadowing"
+        } else {
+            "ПК должен быть онлайн"
+        })
+        .clicked()
+    {
+        action = Some(HallMenuAction::ShadowControl);
+    }
+    if ui
+        .add_enabled(interactive, egui::Button::new("Удалённая консоль"))
+        .clicked()
+    {
+        action = Some(HallMenuAction::RemoteConsole);
+    }
+
+    ui.menu_button("Быстрые команды", |ui| {
+        ui.add_enabled_ui(interactive, |ui| {
+            for (label, item) in [
+                ("Запретить USB-флешки", HallMenuAction::QuickUsbBlock),
+                ("Разрешить USB-флешки", HallMenuAction::QuickUsbAllow),
+                ("Показать USB-устройства", HallMenuAction::QuickUsbList),
+                ("Отключить звук", HallMenuAction::QuickMute),
+                ("Включить звук", HallMenuAction::QuickUnmute),
+                ("Заблокировать экран", HallMenuAction::QuickLock),
+            ] {
+                if ui.button(label).clicked() {
+                    action = Some(item);
+                    ui.close_menu();
+                }
+            }
+        });
+        ui.separator();
+        if ui.button("Открыть справочник команд…").clicked() {
+            action = Some(HallMenuAction::OpenHandbook);
+            ui.close_menu();
+        }
+    });
+    ui.menu_button("Файлы и скрипты", |ui| {
+        ui.add_enabled_ui(interactive, |ui| {
+            if ui.button("Отправить файл…").clicked() {
+                action = Some(HallMenuAction::SendFile);
+                ui.close_menu();
+            }
+            if ui.button("Запустить BAT/CMD…").clicked() {
+                action = Some(HallMenuAction::RunBat);
+                ui.close_menu();
+            }
+        });
+    });
+    ui.menu_button("Питание и настройки", |ui| {
+        if ui
+            .add_enabled(
+                agent.mac_address.is_some(),
+                egui::Button::new("Включить по WoL"),
+            )
+            .clicked()
+        {
+            action = Some(HallMenuAction::Wake);
+            ui.close_menu();
+        }
+        ui.separator();
+        if ui
+            .add_enabled(interactive, egui::Button::new("Перезагрузить ПК…"))
+            .clicked()
+        {
+            action = Some(HallMenuAction::Reboot);
+            ui.close_menu();
+        }
+        if ui
+            .add_enabled(interactive, egui::Button::new("Выключить ПК…"))
+            .clicked()
+        {
+            action = Some(HallMenuAction::Shutdown);
+            ui.close_menu();
+        }
+        ui.separator();
+        if ui.button("Настроить плитку…").clicked() {
+            action = Some(HallMenuAction::ConfigureTile);
+            ui.close_menu();
+        }
+    });
+    action
+}
+
+pub fn supports_rdp_shadowing(agent: &AgentState) -> bool {
+    let os = agent.os.to_lowercase();
+    !os.contains("home") && !os.contains("домаш")
 }
 
 fn map_width(columns: i32) -> f32 {
@@ -692,6 +855,15 @@ mod tests {
             .map(|tile| (tile.grid_x, tile.grid_y))
             .collect();
         assert_eq!(positions.len(), 3);
+    }
+
+    #[test]
+    fn detects_windows_home_for_shadowing() {
+        let mut pc = agent("home", None, None);
+        pc.os = "Windows 11 Home".into();
+        assert!(!supports_rdp_shadowing(&pc));
+        pc.os = "Windows 11 Pro".into();
+        assert!(supports_rdp_shadowing(&pc));
     }
 
     #[test]
