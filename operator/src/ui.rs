@@ -9,6 +9,7 @@ use fleetcontrol_shared::{
     AgentState, AgentStatus, JournalFilter, OperationEntry, OperatorCommand, PresetShell,
     RunBatAction, TaskStatus,
 };
+use fleetcontrol_ui_kit::{show_hall_map, view_mode_switcher, AgentViewMode, HallMapState};
 use tokio::runtime::Runtime;
 use uuid::Uuid;
 
@@ -37,6 +38,8 @@ enum TargetMode {
 struct PerServerUi {
     tab: ServerTab,
     selected_agents: HashSet<String>,
+    hall_view_mode: AgentViewMode,
+    hall_map_state: HallMapState,
     target_mode: TargetMode,
     alias_editing: Option<(String, String)>,
 
@@ -88,6 +91,8 @@ impl Default for PerServerUi {
         Self {
             tab: ServerTab::Computers,
             selected_agents: HashSet::new(),
+            hall_view_mode: AgentViewMode::Map,
+            hall_map_state: HallMapState::default(),
             target_mode: TargetMode::Selected,
             alias_editing: None,
             file_path: String::new(),
@@ -1203,6 +1208,8 @@ fn render_computers_tab(
     }
 
     ui.horizontal(|ui| {
+        view_mode_switcher(ui, &mut ui_state.hall_view_mode);
+        ui.separator();
         if ui.button("Выбрать все онлайн").clicked() {
             ui_state.selected_agents = agents
                 .iter()
@@ -1217,175 +1224,184 @@ fn render_computers_tab(
     });
     ui.separator();
 
-    ScrollArea::vertical().show(ui, |ui| {
-        egui::Grid::new("op_agents_table")
-            .striped(true)
-            .num_columns(14)
-            .show(ui, |ui| {
-                ui.strong("Выбор");
-                ui.strong("Статус");
-                ui.strong("Agent ID");
-                ui.strong("Метка");
-                ui.strong("Имя ПК");
-                ui.strong("IP");
-                ui.strong("MAC");
-                ui.strong("Версия");
-                ui.strong("ОС");
-                ui.strong("Подключён");
-                ui.strong("Активность");
-                ui.strong("Задача");
-                ui.strong("Результат");
-                ui.strong("Действия");
-                ui.end_row();
+    if ui_state.hall_view_mode == AgentViewMode::List {
+        ScrollArea::vertical().show(ui, |ui| {
+            egui::Grid::new("op_agents_table")
+                .striped(true)
+                .num_columns(14)
+                .show(ui, |ui| {
+                    ui.strong("Выбор");
+                    ui.strong("Статус");
+                    ui.strong("Agent ID");
+                    ui.strong("Метка");
+                    ui.strong("Имя ПК");
+                    ui.strong("IP");
+                    ui.strong("MAC");
+                    ui.strong("Версия");
+                    ui.strong("ОС");
+                    ui.strong("Подключён");
+                    ui.strong("Активность");
+                    ui.strong("Задача");
+                    ui.strong("Результат");
+                    ui.strong("Действия");
+                    ui.end_row();
 
-                for agent in agents.iter() {
-                    let mut selected = ui_state.selected_agents.contains(&agent.agent_id);
-                    if ui.checkbox(&mut selected, "").changed() {
-                        if selected {
-                            ui_state.selected_agents.insert(agent.agent_id.clone());
-                        } else {
-                            ui_state.selected_agents.remove(&agent.agent_id);
+                    for agent in agents.iter() {
+                        let mut selected = ui_state.selected_agents.contains(&agent.agent_id);
+                        if ui.checkbox(&mut selected, "").changed() {
+                            if selected {
+                                ui_state.selected_agents.insert(agent.agent_id.clone());
+                            } else {
+                                ui_state.selected_agents.remove(&agent.agent_id);
+                            }
                         }
-                    }
-                    ui.label(status_label(agent));
-                    ui.label(&agent.agent_id);
+                        ui.label(status_label(agent));
+                        ui.label(&agent.agent_id);
 
-                    let editing_this = ui_state
-                        .alias_editing
-                        .as_ref()
-                        .is_some_and(|(id, _)| id == &agent.agent_id);
-                    if editing_this {
-                        let mut save = false;
-                        let mut cancel = false;
-                        if let Some((_, text)) = ui_state.alias_editing.as_mut() {
-                            let resp = ui.add(
-                                TextEdit::singleline(text)
-                                    .desired_width(110.0)
-                                    .hint_text("Например: ПК-7"),
-                            );
-                            if resp.lost_focus() {
-                                if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                                    cancel = true;
-                                } else {
-                                    save = true;
+                        let editing_this = ui_state
+                            .alias_editing
+                            .as_ref()
+                            .is_some_and(|(id, _)| id == &agent.agent_id);
+                        if editing_this {
+                            let mut save = false;
+                            let mut cancel = false;
+                            if let Some((_, text)) = ui_state.alias_editing.as_mut() {
+                                let resp = ui.add(
+                                    TextEdit::singleline(text)
+                                        .desired_width(110.0)
+                                        .hint_text("Например: ПК-7"),
+                                );
+                                if resp.lost_focus() {
+                                    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                                        cancel = true;
+                                    } else {
+                                        save = true;
+                                    }
+                                }
+                                resp.request_focus();
+                            }
+                            if cancel {
+                                ui_state.alias_editing = None;
+                            } else if save {
+                                if let Some((id, text)) = ui_state.alias_editing.take() {
+                                    handle.send_command(OperatorCommand::AgentSetDisplayName {
+                                        request_id: new_req_id(),
+                                        agent_id: id,
+                                        display_name: text.trim().to_string(),
+                                    });
                                 }
                             }
-                            resp.request_focus();
+                        } else {
+                            let caption = if agent.display_name.is_empty() {
+                                RichText::new("✎ подписать").weak().small()
+                            } else {
+                                RichText::new(format!("✎ {}", agent.display_name))
+                                    .color(Color32::from_rgb(140, 200, 255))
+                            };
+                            if ui
+                                .add(egui::Label::new(caption).sense(egui::Sense::click()))
+                                .on_hover_text("Клик — редактировать метку ПК на сервере")
+                                .clicked()
+                            {
+                                ui_state.alias_editing =
+                                    Some((agent.agent_id.clone(), agent.display_name.clone()));
+                            }
                         }
-                        if cancel {
-                            ui_state.alias_editing = None;
-                        } else if save {
-                            if let Some((id, text)) = ui_state.alias_editing.take() {
-                                handle.send_command(OperatorCommand::AgentSetDisplayName {
+
+                        ui.label(&agent.hostname);
+                        ui.label(&agent.ip);
+                        ui.label(agent.mac_address.as_deref().unwrap_or("—"));
+                        ui.label(&agent.agent_version);
+                        ui.label(&agent.os);
+                        ui.label(
+                            agent
+                                .connected_at
+                                .map(|t| format_local_time(t, "%d.%m %H:%M:%S"))
+                                .unwrap_or_else(|| "—".into()),
+                        );
+                        ui.label(
+                            agent
+                                .last_activity
+                                .map(|t| format_local_time(t, "%d.%m %H:%M:%S"))
+                                .unwrap_or_else(|| "—".into()),
+                        );
+                        ui.label(agent.active_task.as_deref().unwrap_or("—"));
+                        ui.label(agent.last_result.as_deref().unwrap_or("—"));
+                        ui.horizontal(|ui| {
+                            if agent.online {
+                                if ui.small_button("Файл").clicked() {
+                                    ui_state.selected_agents.insert(agent.agent_id.clone());
+                                    ui_state.tab = ServerTab::Files;
+                                }
+                                if ui.small_button("BAT").clicked() {
+                                    ui_state.selected_agents.insert(agent.agent_id.clone());
+                                    ui_state.tab = ServerTab::Bat;
+                                }
+                                if ui.small_button("Консоль").clicked() {
+                                    ui_state.console_targets.insert(agent.agent_id.clone());
+                                    ui_state.tab = ServerTab::Console;
+                                }
+                            } else if agent.mac_address.is_some()
+                                && agent.status == AgentStatus::Active
+                                && ui.small_button("Включить").clicked()
+                            {
+                                handle.send_command(OperatorCommand::AgentWake {
                                     request_id: new_req_id(),
-                                    agent_id: id,
-                                    display_name: text.trim().to_string(),
+                                    agent_id: agent.agent_id.clone(),
                                 });
                             }
-                        }
-                    } else {
-                        let caption = if agent.display_name.is_empty() {
-                            RichText::new("✎ подписать").weak().small()
-                        } else {
-                            RichText::new(format!("✎ {}", agent.display_name))
-                                .color(Color32::from_rgb(140, 200, 255))
-                        };
-                        if ui
-                            .add(egui::Label::new(caption).sense(egui::Sense::click()))
-                            .on_hover_text("Клик — редактировать метку ПК на сервере")
-                            .clicked()
-                        {
-                            ui_state.alias_editing =
-                                Some((agent.agent_id.clone(), agent.display_name.clone()));
-                        }
-                    }
-
-                    ui.label(&agent.hostname);
-                    ui.label(&agent.ip);
-                    ui.label(agent.mac_address.as_deref().unwrap_or("—"));
-                    ui.label(&agent.agent_version);
-                    ui.label(&agent.os);
-                    ui.label(
-                        agent
-                            .connected_at
-                            .map(|t| format_local_time(t, "%d.%m %H:%M:%S"))
-                            .unwrap_or_else(|| "—".into()),
-                    );
-                    ui.label(
-                        agent
-                            .last_activity
-                            .map(|t| format_local_time(t, "%d.%m %H:%M:%S"))
-                            .unwrap_or_else(|| "—".into()),
-                    );
-                    ui.label(agent.active_task.as_deref().unwrap_or("—"));
-                    ui.label(agent.last_result.as_deref().unwrap_or("—"));
-                    ui.horizontal(|ui| {
-                        if agent.online {
-                            if ui.small_button("Файл").clicked() {
-                                ui_state.selected_agents.insert(agent.agent_id.clone());
-                                ui_state.tab = ServerTab::Files;
-                            }
-                            if ui.small_button("BAT").clicked() {
-                                ui_state.selected_agents.insert(agent.agent_id.clone());
-                                ui_state.tab = ServerTab::Bat;
-                            }
-                            if ui.small_button("Консоль").clicked() {
-                                ui_state.console_targets.insert(agent.agent_id.clone());
-                                ui_state.tab = ServerTab::Console;
-                            }
-                        } else if agent.mac_address.is_some()
-                            && agent.status == AgentStatus::Active
-                            && ui.small_button("Включить").clicked()
-                        {
-                            handle.send_command(OperatorCommand::AgentWake {
-                                request_id: new_req_id(),
-                                agent_id: agent.agent_id.clone(),
-                            });
-                        }
-                        ui.menu_button("Управление", |ui| {
-                            if agent.status == AgentStatus::Blocked {
-                                if ui.button("Разблокировать").clicked() {
-                                    handle.send_command(OperatorCommand::AgentUnblock {
+                            ui.menu_button("Управление", |ui| {
+                                if agent.status == AgentStatus::Blocked {
+                                    if ui.button("Разблокировать").clicked() {
+                                        handle.send_command(OperatorCommand::AgentUnblock {
+                                            request_id: new_req_id(),
+                                            agent_id: agent.agent_id.clone(),
+                                        });
+                                        ui.close_menu();
+                                    }
+                                } else if ui.button("Заблокировать").clicked() {
+                                    handle.send_command(OperatorCommand::AgentBlock {
                                         request_id: new_req_id(),
                                         agent_id: agent.agent_id.clone(),
                                     });
                                     ui.close_menu();
                                 }
-                            } else if ui.button("Заблокировать").clicked() {
-                                handle.send_command(OperatorCommand::AgentBlock {
-                                    request_id: new_req_id(),
-                                    agent_id: agent.agent_id.clone(),
-                                });
-                                ui.close_menu();
-                            }
-                            if ui.button("Сбросить токен").clicked() {
-                                handle.send_command(OperatorCommand::AgentRotateToken {
-                                    request_id: new_req_id(),
-                                    agent_id: agent.agent_id.clone(),
-                                });
-                                ui.close_menu();
-                            }
-                            if ui.button("Отозвать доступ").clicked() {
-                                handle.send_command(OperatorCommand::AgentRevoke {
-                                    request_id: new_req_id(),
-                                    agent_id: agent.agent_id.clone(),
-                                    reason: Some("отозван оператором".into()),
-                                });
-                                ui.close_menu();
-                            }
-                            if ui.button("Удалить из реестра").clicked() {
-                                handle.send_command(OperatorCommand::AgentRemove {
-                                    request_id: new_req_id(),
-                                    agent_id: agent.agent_id.clone(),
-                                });
-                                ui.close_menu();
-                            }
+                                if ui.button("Сбросить токен").clicked() {
+                                    handle.send_command(OperatorCommand::AgentRotateToken {
+                                        request_id: new_req_id(),
+                                        agent_id: agent.agent_id.clone(),
+                                    });
+                                    ui.close_menu();
+                                }
+                                if ui.button("Отозвать доступ").clicked() {
+                                    handle.send_command(OperatorCommand::AgentRevoke {
+                                        request_id: new_req_id(),
+                                        agent_id: agent.agent_id.clone(),
+                                        reason: Some("отозван оператором".into()),
+                                    });
+                                    ui.close_menu();
+                                }
+                                if ui.button("Удалить из реестра").clicked() {
+                                    handle.send_command(OperatorCommand::AgentRemove {
+                                        request_id: new_req_id(),
+                                        agent_id: agent.agent_id.clone(),
+                                    });
+                                    ui.close_menu();
+                                }
+                            });
                         });
-                    });
-                    ui.end_row();
-                }
-            });
-    });
+                        ui.end_row();
+                    }
+                });
+        });
+    } else {
+        let _ = show_hall_map(
+            ui,
+            agents,
+            &mut ui_state.selected_agents,
+            &mut ui_state.hall_map_state,
+        );
+    }
 }
 
 fn render_network_tab(

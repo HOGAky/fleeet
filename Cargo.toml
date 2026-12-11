@@ -1,5 +1,5 @@
 [workspace]
-members = ["shared", "server", "agent", "operator"]
+members = ["shared", "server", "agent", "operator", "ui-kit"]
 resolver = "2"
 
 [profile.release]

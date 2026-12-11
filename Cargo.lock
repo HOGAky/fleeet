@@ -1400,6 +1400,7 @@ dependencies = [
  "clap",
  "eframe",
  "fleetcontrol-shared",
+ "fleetcontrol-ui-kit",
  "futures-util",
  "hex",
  "rfd",
@@ -1430,6 +1431,7 @@ dependencies = [
  "eframe",
  "encoding_rs",
  "fleetcontrol-shared",
+ "fleetcontrol-ui-kit",
  "futures-util",
  "hex",
  "rcgen",
@@ -1471,6 +1473,14 @@ dependencies = [
  "thiserror 1.0.69",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "fleetcontrol-ui-kit"
+version = "1.0.0"
+dependencies = [
+ "egui",
+ "fleetcontrol-shared",
 ]
 
 [[package]]

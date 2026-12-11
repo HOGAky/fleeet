@@ -1,0 +1,502 @@
+use std::collections::HashSet;
+
+use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
+use fleetcontrol_shared::{AgentState, AgentStatus};
+
+const TILE_WIDTH: f32 = 146.0;
+const TILE_HEIGHT: f32 = 96.0;
+const TILE_GAP: f32 = 12.0;
+const MAP_PADDING: f32 = 14.0;
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum AgentViewMode {
+    #[default]
+    Map,
+    List,
+}
+
+pub fn view_mode_switcher(ui: &mut egui::Ui, mode: &mut AgentViewMode) {
+    ui.selectable_value(mode, AgentViewMode::Map, "Карта зала");
+    ui.selectable_value(mode, AgentViewMode::List, "Список");
+}
+
+#[derive(Debug, Default)]
+pub struct HallMapState {
+    drag_start: Option<Pos2>,
+    drag_current: Option<Pos2>,
+    drag_additive: bool,
+}
+
+#[derive(Debug, Default)]
+pub struct HallMapOutput {
+    pub context_agent: Option<String>,
+    pub context_position: Option<Pos2>,
+}
+
+#[derive(Debug, Clone)]
+pub struct HallTile<'a> {
+    pub agent: &'a AgentState,
+    pub grid_x: i32,
+    pub grid_y: i32,
+    pub automatic_position: bool,
+}
+
+pub fn layout_hall_tiles(agents: &[AgentState]) -> Vec<HallTile<'_>> {
+    let mut occupied = HashSet::new();
+    let mut explicit_positions = Vec::with_capacity(agents.len());
+    for agent in agents {
+        let explicit = match (agent.grid_x, agent.grid_y) {
+            (Some(x), Some(y)) if x >= 0 && y >= 0 && occupied.insert((x, y)) => Some((x, y)),
+            _ => None,
+        };
+        explicit_positions.push(explicit);
+    }
+
+    agents
+        .iter()
+        .zip(explicit_positions)
+        .map(|(agent, explicit)| {
+            let (grid_x, grid_y, automatic_position) = if let Some((x, y)) = explicit {
+                (x, y, false)
+            } else {
+                let (x, y) = first_free_cell(&occupied);
+                occupied.insert((x, y));
+                (x, y, true)
+            };
+            HallTile {
+                agent,
+                grid_x,
+                grid_y,
+                automatic_position,
+            }
+        })
+        .collect()
+}
+
+fn first_free_cell(occupied: &HashSet<(i32, i32)>) -> (i32, i32) {
+    let limit = occupied.len() as i32;
+    for y in 0..=limit {
+        for x in 0..=limit {
+            if !occupied.contains(&(x, y)) {
+                return (x, y);
+            }
+        }
+    }
+    (limit + 1, 0)
+}
+
+pub fn show_hall_map(
+    ui: &mut egui::Ui,
+    agents: &[AgentState],
+    selected: &mut HashSet<String>,
+    state: &mut HallMapState,
+) -> HallMapOutput {
+    let tiles = layout_hall_tiles(agents);
+    let max_x = tiles.iter().map(|tile| tile.grid_x).max().unwrap_or(3);
+    let max_y = tiles.iter().map(|tile| tile.grid_y).max().unwrap_or(1);
+    let columns = (max_x + 1).max(4);
+    let rows = (max_y + 1).max(2);
+    let required_width = map_width(columns);
+    let required_height = map_height(rows);
+
+    egui::ScrollArea::both()
+        .auto_shrink([false, false])
+        .show_viewport(ui, |ui, viewport| {
+            let viewport_width = if viewport.width().is_finite() {
+                viewport.width()
+            } else {
+                required_width
+            };
+            let viewport_height = if viewport.height().is_finite() {
+                viewport.height()
+            } else {
+                required_height
+            };
+            let size = Vec2::new(
+                required_width.max(viewport_width),
+                required_height.max(viewport_height),
+            );
+            let (canvas, painter) = ui.allocate_painter(size, Sense::click_and_drag());
+            let canvas_rect = canvas.rect;
+            painter.rect_filled(canvas_rect, 6.0, Color32::from_rgb(14, 18, 26));
+
+            paint_empty_grid(&painter, canvas_rect, columns, rows);
+
+            if canvas.drag_started() {
+                state.drag_start = canvas.interact_pointer_pos();
+                state.drag_current = state.drag_start;
+                state.drag_additive = ui.input(|input| input.modifiers.ctrl);
+            }
+            if canvas.dragged() {
+                if let Some(pointer) = canvas.interact_pointer_pos() {
+                    state.drag_current = Some(pointer);
+                }
+            }
+
+            let mut output = HallMapOutput::default();
+            let mut tile_rects = Vec::with_capacity(tiles.len());
+            for tile in &tiles {
+                let rect = tile_rect(canvas_rect, tile.grid_x, tile.grid_y);
+                tile_rects.push((tile.agent.agent_id.clone(), rect));
+                let response = ui.interact(
+                    rect,
+                    ui.id().with(("hall_tile", &tile.agent.agent_id)),
+                    Sense::click(),
+                );
+                let is_selected = selected.contains(&tile.agent.agent_id);
+                paint_tile(&painter, rect, tile, is_selected, response.hovered());
+                let response = response.on_hover_text(tile_tooltip(tile.agent));
+
+                if response.secondary_clicked() {
+                    if !selected.contains(&tile.agent.agent_id) {
+                        selected.clear();
+                        selected.insert(tile.agent.agent_id.clone());
+                    }
+                    output.context_agent = Some(tile.agent.agent_id.clone());
+                    output.context_position = response.interact_pointer_pos();
+                } else if response.clicked() {
+                    let additive = ui.input(|input| input.modifiers.ctrl);
+                    if additive {
+                        if !selected.insert(tile.agent.agent_id.clone()) {
+                            selected.remove(&tile.agent.agent_id);
+                        }
+                    } else {
+                        selected.clear();
+                        selected.insert(tile.agent.agent_id.clone());
+                    }
+                }
+            }
+
+            if canvas.clicked() {
+                if let Some(pointer) = canvas.interact_pointer_pos() {
+                    if !tile_rects.iter().any(|(_, rect)| rect.contains(pointer)) {
+                        selected.clear();
+                    }
+                } else {
+                    selected.clear();
+                }
+            }
+
+            if canvas.drag_stopped() {
+                if let (Some(start), Some(end)) = (state.drag_start, state.drag_current) {
+                    let drag_rect = Rect::from_two_pos(start, end);
+                    let hit_ids: Vec<String> = tile_rects
+                        .iter()
+                        .filter(|(_, rect)| rect.intersects(drag_rect))
+                        .map(|(agent_id, _)| agent_id.clone())
+                        .collect();
+                    if !state.drag_additive {
+                        selected.clear();
+                    }
+                    selected.extend(hit_ids);
+                }
+                state.drag_start = None;
+                state.drag_current = None;
+                state.drag_additive = false;
+            }
+
+            if canvas.dragged() {
+                if let (Some(start), Some(end)) = (state.drag_start, state.drag_current) {
+                    let drag_rect = Rect::from_two_pos(start, end);
+                    painter.rect_filled(
+                        drag_rect,
+                        2.0,
+                        Color32::from_rgba_unmultiplied(60, 160, 255, 32),
+                    );
+                    painter.rect_stroke(
+                        drag_rect,
+                        2.0,
+                        Stroke::new(1.0_f32, Color32::from_rgb(90, 190, 255)),
+                        StrokeKind::Inside,
+                    );
+                }
+            }
+
+            output
+        })
+        .inner
+}
+
+fn map_width(columns: i32) -> f32 {
+    MAP_PADDING * 2.0 + columns as f32 * TILE_WIDTH + (columns - 1).max(0) as f32 * TILE_GAP
+}
+
+fn map_height(rows: i32) -> f32 {
+    MAP_PADDING * 2.0 + rows as f32 * TILE_HEIGHT + (rows - 1).max(0) as f32 * TILE_GAP
+}
+
+fn tile_rect(canvas: Rect, grid_x: i32, grid_y: i32) -> Rect {
+    let x = canvas.min.x + MAP_PADDING + grid_x as f32 * (TILE_WIDTH + TILE_GAP);
+    let y = canvas.min.y + MAP_PADDING + grid_y as f32 * (TILE_HEIGHT + TILE_GAP);
+    Rect::from_min_size(egui::pos2(x, y), Vec2::new(TILE_WIDTH, TILE_HEIGHT))
+}
+
+fn paint_empty_grid(painter: &egui::Painter, canvas: Rect, columns: i32, rows: i32) {
+    for y in 0..rows {
+        for x in 0..columns {
+            let rect = tile_rect(canvas, x, y).shrink(1.0);
+            painter.rect_stroke(
+                rect,
+                6.0,
+                Stroke::new(1.0_f32, Color32::from_rgb(29, 35, 48)),
+                StrokeKind::Inside,
+            );
+        }
+    }
+}
+
+fn paint_tile(
+    painter: &egui::Painter,
+    rect: Rect,
+    tile: &HallTile<'_>,
+    selected: bool,
+    hovered: bool,
+) {
+    let (fill, border, indicator) = tile_colors(tile.agent);
+    let fill = if hovered {
+        fill.gamma_multiply(1.18)
+    } else {
+        fill
+    };
+    painter.rect_filled(rect, 8.0, fill);
+    painter.rect_stroke(
+        rect,
+        8.0,
+        Stroke::new(if selected { 2.5_f32 } else { 1.5_f32 }, border),
+        StrokeKind::Inside,
+    );
+    if selected {
+        painter.rect_stroke(
+            rect.expand(2.0),
+            9.0,
+            Stroke::new(1.0_f32, Color32::from_rgb(215, 238, 255)),
+            StrokeKind::Inside,
+        );
+    }
+
+    painter.circle_filled(rect.right_top() + Vec2::new(-13.0, 13.0), 5.0, indicator);
+
+    let primary = tile
+        .agent
+        .display_number
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or(&tile.agent.hostname);
+    painter.text(
+        rect.center_top() + Vec2::new(0.0, 27.0),
+        Align2::CENTER_CENTER,
+        ellipsize(primary, 13),
+        FontId::proportional(22.0),
+        Color32::from_rgb(235, 242, 250),
+    );
+    painter.text(
+        rect.center_top() + Vec2::new(0.0, 51.0),
+        Align2::CENTER_CENTER,
+        ellipsize(&tile.agent.hostname, 20),
+        FontId::proportional(11.0),
+        Color32::from_rgb(168, 181, 198),
+    );
+
+    let subtitle = tile
+        .agent
+        .zone_name
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+        .or(if tile.agent.display_name.is_empty() {
+            None
+        } else {
+            Some(tile.agent.display_name.as_str())
+        })
+        .unwrap_or(&tile.agent.agent_id);
+    painter.text(
+        rect.center_bottom() + Vec2::new(0.0, -23.0),
+        Align2::CENTER_CENTER,
+        ellipsize(subtitle, 21),
+        FontId::proportional(11.0),
+        Color32::from_rgb(126, 204, 230),
+    );
+    painter.text(
+        rect.center_bottom() + Vec2::new(0.0, -8.0),
+        Align2::CENTER_CENTER,
+        status_text(tile.agent),
+        FontId::proportional(10.0),
+        indicator,
+    );
+}
+
+fn tile_colors(agent: &AgentState) -> (Color32, Color32, Color32) {
+    match agent.status {
+        AgentStatus::Pending => (
+            Color32::from_rgb(45, 39, 28),
+            Color32::from_rgb(235, 198, 65),
+            Color32::from_rgb(235, 198, 65),
+        ),
+        AgentStatus::Revoked | AgentStatus::Blocked => (
+            Color32::from_rgb(34, 36, 42),
+            Color32::from_rgb(82, 87, 96),
+            Color32::from_rgb(105, 110, 120),
+        ),
+        AgentStatus::Active => {
+            if agent.online && agent.active_task.is_some() {
+                (
+                    Color32::from_rgb(42, 40, 31),
+                    Color32::from_rgb(238, 151, 49),
+                    Color32::from_rgb(238, 151, 49),
+                )
+            } else if agent.online {
+                (
+                    Color32::from_rgb(19, 45, 75),
+                    Color32::from_rgb(41, 196, 222),
+                    Color32::from_rgb(41, 222, 184),
+                )
+            } else if agent.waking_since.is_some() {
+                (
+                    Color32::from_rgb(39, 38, 32),
+                    Color32::from_rgb(180, 132, 52),
+                    Color32::from_rgb(180, 132, 52),
+                )
+            } else {
+                (
+                    Color32::from_rgb(32, 34, 40),
+                    Color32::from_rgb(76, 82, 94),
+                    Color32::from_rgb(105, 110, 120),
+                )
+            }
+        }
+    }
+}
+
+fn status_text(agent: &AgentState) -> &'static str {
+    match agent.status {
+        AgentStatus::Pending => "Ожидает одобрения",
+        AgentStatus::Revoked => "Отозван",
+        AgentStatus::Blocked => "Заблокирован",
+        AgentStatus::Active => {
+            if agent.online {
+                if agent.active_task.is_some() {
+                    "Онлайн · задача"
+                } else {
+                    "Онлайн"
+                }
+            } else if agent.waking_since.is_some() {
+                "Включается"
+            } else {
+                "Оффлайн"
+            }
+        }
+    }
+}
+
+fn tile_tooltip(agent: &AgentState) -> String {
+    format!(
+        "Hostname: {}\nAgent ID: {}\nIP: {}\nMAC: {}\nВерсия агента: {}\nОС: {}\nSessionId: {}\nМетка: {}\nНомер: {}\nЗона: {}\nПозиция: {}\nЗаметка: {}",
+        agent.hostname,
+        agent.agent_id,
+        agent.ip,
+        agent.mac_address.as_deref().unwrap_or("—"),
+        agent.agent_version,
+        agent.os,
+        agent
+            .active_session_id
+            .map(|id| id.to_string())
+            .unwrap_or_else(|| "—".into()),
+        if agent.display_name.is_empty() {
+            "—"
+        } else {
+            &agent.display_name
+        },
+        agent.display_number.as_deref().unwrap_or("—"),
+        agent.zone_name.as_deref().unwrap_or("—"),
+        match (agent.grid_x, agent.grid_y) {
+            (Some(x), Some(y)) => format!("{x}, {y}"),
+            _ => "авто".into(),
+        },
+        agent.notes.as_deref().unwrap_or("—"),
+    )
+}
+
+fn ellipsize(value: &str, max_chars: usize) -> String {
+    let mut chars = value.chars();
+    let mut result: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        result.pop();
+        result.push('…');
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn agent(id: &str, grid_x: Option<i32>, grid_y: Option<i32>) -> AgentState {
+        AgentState {
+            agent_id: id.into(),
+            hostname: format!("HOST-{id}"),
+            ip: "192.168.1.10".into(),
+            agent_version: "1.0.0".into(),
+            os: "Windows 11 Pro".into(),
+            mac_address: None,
+            status: AgentStatus::Active,
+            online: true,
+            connected_at: None,
+            last_activity: None,
+            active_task: None,
+            last_result: None,
+            waking_since: None,
+            display_name: String::new(),
+            display_number: None,
+            zone_name: None,
+            grid_x,
+            grid_y,
+            notes: None,
+            active_session_id: None,
+        }
+    }
+
+    #[test]
+    fn layout_preserves_unique_explicit_positions() {
+        let agents = vec![agent("a", Some(3), Some(2)), agent("b", Some(0), Some(0))];
+        let layout = layout_hall_tiles(&agents);
+        assert_eq!((layout[0].grid_x, layout[0].grid_y), (3, 2));
+        assert!(!layout[0].automatic_position);
+        assert_eq!((layout[1].grid_x, layout[1].grid_y), (0, 0));
+    }
+
+    #[test]
+    fn layout_assigns_unpositioned_agents_to_free_cells_in_order() {
+        let agents = vec![
+            agent("explicit", Some(0), Some(0)),
+            agent("auto-1", None, None),
+            agent("auto-2", None, None),
+        ];
+        let layout = layout_hall_tiles(&agents);
+        assert_eq!((layout[1].grid_x, layout[1].grid_y), (1, 0));
+        assert_eq!((layout[2].grid_x, layout[2].grid_y), (2, 0));
+        assert!(layout[1].automatic_position);
+    }
+
+    #[test]
+    fn layout_moves_duplicate_and_invalid_positions_to_free_cells() {
+        let agents = vec![
+            agent("a", Some(1), Some(1)),
+            agent("b", Some(1), Some(1)),
+            agent("c", Some(-1), Some(0)),
+        ];
+        let layout = layout_hall_tiles(&agents);
+        assert_eq!((layout[0].grid_x, layout[0].grid_y), (1, 1));
+        assert_ne!((layout[1].grid_x, layout[1].grid_y), (1, 1));
+        assert_ne!((layout[2].grid_x, layout[2].grid_y), (1, 1));
+        let positions: HashSet<_> = layout
+            .iter()
+            .map(|tile| (tile.grid_x, tile.grid_y))
+            .collect();
+        assert_eq!(positions.len(), 3);
+    }
+
+    #[test]
+    fn ellipsize_is_multibyte_safe() {
+        assert_eq!(ellipsize("Привет", 4), "При…");
+        assert_eq!(ellipsize("abc", 4), "abc");
+    }
+}

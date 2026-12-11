@@ -6,6 +6,7 @@ use std::sync::Arc;
 use chrono::Utc;
 use eframe::egui::{self, Color32, RichText, ScrollArea, TextEdit};
 use fleetcontrol_shared::TaskStatus;
+use fleetcontrol_ui_kit::{show_hall_map, view_mode_switcher, AgentViewMode, HallMapState};
 use sha2::{Digest, Sha256};
 use std::io::Read;
 use tokio::runtime::Runtime;
@@ -46,6 +47,8 @@ pub struct FleetControlApp {
     runtime: Runtime,
     tab: Tab,
     selected_agents: HashSet<String>,
+    hall_view_mode: AgentViewMode,
+    hall_map_state: HallMapState,
     target_mode: TargetMode,
     status_message: String,
 
@@ -121,6 +124,8 @@ impl FleetControlApp {
             runtime,
             tab: Tab::Computers,
             selected_agents: HashSet::new(),
+            hall_view_mode: AgentViewMode::Map,
+            hall_map_state: HallMapState::default(),
             target_mode: TargetMode::Selected,
             status_message: String::new(),
             file_path: String::new(),
@@ -323,6 +328,8 @@ impl FleetControlApp {
         }
 
         ui.horizontal(|ui| {
+            view_mode_switcher(ui, &mut self.hall_view_mode);
+            ui.separator();
             if ui.button("Выбрать все онлайн").clicked() {
                 self.selected_agents = agents
                     .iter()
@@ -336,8 +343,9 @@ impl FleetControlApp {
             ui.label(format!("Выбрано: {}", self.selected_agents.len()));
         });
         ui.separator();
-        ScrollArea::vertical().show(ui, |ui| {
-            egui::Grid::new("agents_table")
+        if self.hall_view_mode == AgentViewMode::List {
+            ScrollArea::vertical().show(ui, |ui| {
+                egui::Grid::new("agents_table")
                 .striped(true)
                 .num_columns(14)
                 .show(ui, |ui| {
@@ -534,7 +542,15 @@ impl FleetControlApp {
                         ui.end_row();
                     }
                 });
-        });
+            });
+        } else {
+            let _ = show_hall_map(
+                ui,
+                &agents,
+                &mut self.selected_agents,
+                &mut self.hall_map_state,
+            );
+        }
     }
 
     fn target_selector(&mut self, ui: &mut egui::Ui, agents: &[AgentUi]) -> Vec<String> {
