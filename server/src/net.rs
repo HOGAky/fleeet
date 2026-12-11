@@ -2,8 +2,8 @@ use anyhow::{Context, Result};
 use chrono::Utc;
 use dashmap::DashMap;
 use fleetcontrol_shared::{
-    HallLayout, InstallerShareInfo, Message, OperatorEvent, TaskStatus, DEFAULT_OPERATION_ORIGIN,
-    PROTOCOL_VERSION,
+    HallLayout, InstallerShareInfo, Message, OperatorEvent, ShadowTarget, TaskStatus,
+    DEFAULT_OPERATION_ORIGIN, PROTOCOL_VERSION,
 };
 use futures_util::StreamExt;
 use std::io::Write;
@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, watch, Semaphore};
+use tokio::sync::{mpsc, oneshot, watch, Semaphore};
 use tokio::time::{timeout, Duration};
 use tokio_util::codec::{FramedRead, LinesCodec, LinesCodecError};
 use uuid::Uuid;
@@ -59,6 +59,7 @@ pub struct NetworkState {
     pub scan_state: crate::discovery::SharedScan,
     pub deploy_state: crate::deploy::SharedDeploy,
     pub installer_share: Arc<std::sync::Mutex<Option<InstallerShareHandle>>>,
+    pending_shadow: Arc<DashMap<String, oneshot::Sender<std::result::Result<u32, String>>>>,
     registration_attempts: Arc<DashMap<String, (u32, std::time::Instant)>>,
     // Pending-ротации (agent_id -> хеш нового токена) хранятся в SQLite через
     // Registry: перезапуск сервера в середине ротации не теряет состояние.
@@ -112,6 +113,7 @@ impl NetworkState {
             scan_state: Default::default(),
             deploy_state: Default::default(),
             installer_share: Arc::new(std::sync::Mutex::new(None)),
+            pending_shadow: Arc::new(DashMap::new()),
             registration_attempts: Arc::new(DashMap::new()),
         }
     }
@@ -397,6 +399,118 @@ impl NetworkState {
             .await
             .context("connection queue closed")?;
         Ok(())
+    }
+
+    pub async fn prepare_shadow_with_origin(
+        &self,
+        agent_id: &str,
+        control: bool,
+        origin: &str,
+    ) -> Result<ShadowTarget> {
+        let command_id = format!("shadow-{}", Uuid::new_v4());
+        let (tx, rx) = oneshot::channel();
+        self.pending_shadow.insert(command_id.clone(), tx);
+        self.mark_operation_queued_with_origin(
+            "rdp_shadow",
+            agent_id,
+            &command_id,
+            "RDP Shadow",
+            if control {
+                "Подготовка теневого RDP-подключения (управление)".into()
+            } else {
+                "Подготовка теневого RDP-подключения (просмотр)".into()
+            },
+            origin,
+        );
+        let send_result = self
+            .send_message(
+                agent_id,
+                &Message::ShadowPrepare {
+                    command_id: command_id.clone(),
+                    control,
+                },
+            )
+            .await;
+        if let Err(error) = send_result {
+            self.pending_shadow.remove(&command_id);
+            let message = error.to_string();
+            self.finish_operation(
+                agent_id,
+                &command_id,
+                TaskStatus::Failed,
+                None,
+                String::new(),
+                String::new(),
+                Some(message.clone()),
+            );
+            anyhow::bail!(message);
+        }
+
+        let prepared = match timeout(Duration::from_secs(20), rx).await {
+            Ok(Ok(Ok(session_id))) => Ok(session_id),
+            Ok(Ok(Err(error))) => Err(error),
+            Ok(Err(_)) => Err("agent disconnected before shadow preparation result".into()),
+            Err(_) => Err("timeout waiting for shadow preparation".into()),
+        };
+        let session_id = match prepared {
+            Ok(session_id) => session_id,
+            Err(error) => {
+                self.pending_shadow.remove(&command_id);
+                self.finish_operation(
+                    agent_id,
+                    &command_id,
+                    TaskStatus::Failed,
+                    None,
+                    String::new(),
+                    String::new(),
+                    Some(error.clone()),
+                );
+                anyhow::bail!(error);
+            }
+        };
+
+        let ip = {
+            let updated = if let Ok(mut ui) = self.ui.write() {
+                if let Some(agent) = ui.agents.get_mut(agent_id) {
+                    agent.active_session_id = Some(session_id);
+                    agent.last_activity = Some(Utc::now());
+                    Some(agent.clone())
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let ip = updated
+                .as_ref()
+                .map(|agent| agent.ip.clone())
+                .unwrap_or_default();
+            if updated.is_some() {
+                self.emit_agent_by_id(agent_id);
+            }
+            if let Err(error) = self
+                .registry
+                .update_heartbeat(agent_id, Some(session_id), None)
+            {
+                tracing::warn!(%agent_id, %error, "registry shadow session update failed");
+            }
+            ip
+        };
+        self.finish_operation(
+            agent_id,
+            &command_id,
+            TaskStatus::Completed,
+            Some(0),
+            format!("Active console session: {session_id}"),
+            String::new(),
+            None,
+        );
+        Ok(ShadowTarget {
+            agent_id: agent_id.to_string(),
+            ip,
+            session_id,
+            control,
+        })
     }
 
     pub fn record_operation(&self, mut entry: OperationEntry) {
@@ -1238,6 +1352,23 @@ async fn handle_agent_message(state: &NetworkState, agent_id: &str, message: Mes
             // Подтверждаем живость соединения, чтобы агент мог детектировать «мёртвый» сокет.
             if state.is_online(agent_id) {
                 let _ = state.send_message(agent_id, &Message::Pong).await;
+            }
+        }
+        Message::ShadowPrepareResult {
+            command_id,
+            ok,
+            session_id,
+            error,
+        } => {
+            let result = if ok {
+                session_id.ok_or_else(|| "agent returned no session id".to_string())
+            } else {
+                Err(error.unwrap_or_else(|| "shadow preparation failed".into()))
+            };
+            if let Some((_, pending)) = state.pending_shadow.remove(&command_id) {
+                let _ = pending.send(result);
+            } else {
+                tracing::warn!(%agent_id, %command_id, "unexpected shadow preparation result");
             }
         }
         Message::BatResult {

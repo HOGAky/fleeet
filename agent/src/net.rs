@@ -478,6 +478,28 @@ async fn handle_message(
                 let _ = send_message(&outbound, &message).await;
             });
         }
+        Message::ShadowPrepare {
+            command_id,
+            control,
+        } => {
+            tokio::spawn(async move {
+                let message = match crate::shadow::prepare(control).await {
+                    Ok(session_id) => Message::ShadowPrepareResult {
+                        command_id,
+                        ok: true,
+                        session_id: Some(session_id),
+                        error: None,
+                    },
+                    Err(error) => Message::ShadowPrepareResult {
+                        command_id,
+                        ok: false,
+                        session_id: None,
+                        error: Some(error.to_string()),
+                    },
+                };
+                let _ = send_message(&outbound, &message).await;
+            });
+        }
         Message::FileBegin {
             transfer_id,
             file_name,

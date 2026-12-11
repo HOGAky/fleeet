@@ -1,5 +1,5 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant};
 
@@ -7,11 +7,11 @@ use chrono::{DateTime, Utc};
 use eframe::egui::{self, Color32, RichText, ScrollArea, TextEdit};
 use fleetcontrol_shared::{
     AgentState, AgentStatus, HallLayout, JournalFilter, OperationEntry, OperatorCommand,
-    PresetShell, RunBatAction, TaskStatus,
+    PresetShell, RunBatAction, ShadowTarget, TaskStatus,
 };
 use fleetcontrol_ui_kit::{
-    show_hall_map, view_mode_switcher, AgentViewMode, HallMapOptions, HallMapState, HallMenuAction,
-    HallTileEditor, HallZoneEditor,
+    clear_saved_rdp_credentials, launch_rdp_shadow, show_hall_map, view_mode_switcher,
+    AgentViewMode, HallMapOptions, HallMapState, HallMenuAction, HallTileEditor, HallZoneEditor,
 };
 use tokio::runtime::Runtime;
 use uuid::Uuid;
@@ -48,6 +48,7 @@ struct PerServerUi {
     hall_zone_draft: HallZoneEditor,
     hall_tile_editor: Option<HallTileEditor>,
     hall_power_confirm: Option<(HallMenuAction, Vec<String>)>,
+    shadow_pending: Option<Receiver<Result<serde_json::Value, String>>>,
     target_mode: TargetMode,
     alias_editing: Option<(String, String)>,
 
@@ -106,6 +107,7 @@ impl Default for PerServerUi {
             hall_zone_draft: HallZoneEditor::default(),
             hall_tile_editor: None,
             hall_power_confirm: None,
+            shadow_pending: None,
             target_mode: TargetMode::Selected,
             alias_editing: None,
             file_path: String::new(),
@@ -583,6 +585,38 @@ impl OperatorApp {
                 self.save_config_or_warn();
             }
             ui.separator();
+            ui.label("RDP:");
+            let user_resp = ui.add(
+                TextEdit::singleline(&mut self.config.settings.rdp_username)
+                    .desired_width(130.0)
+                    .hint_text("пользователь"),
+            );
+            let pass_resp = ui.add(
+                TextEdit::singleline(&mut self.config.settings.rdp_password)
+                    .password(true)
+                    .desired_width(130.0)
+                    .hint_text("пароль"),
+            );
+            if user_resp.lost_focus() || pass_resp.lost_focus() {
+                self.save_config_or_warn();
+            }
+            if ui
+                .add_enabled(
+                    !self.config.settings.rdp_saved_hosts.is_empty(),
+                    egui::Button::new("Очистить RDP-креды"),
+                )
+                .clicked()
+            {
+                let cleanup = clear_saved_rdp_credentials(&self.config.settings.rdp_saved_hosts);
+                self.config.settings.rdp_saved_hosts.clear();
+                self.save_config_or_warn();
+                self.global_status = if cleanup.errors.is_empty() {
+                    format!("Очищено TERMSRV-записей: {}", cleanup.cleared)
+                } else {
+                    format!("Часть кредов не очищена: {}", cleanup.errors.join("; "))
+                };
+            }
+            ui.separator();
             ui.label(
                 RichText::new(format!("Конфиг: {}", self.config_path.display()))
                     .color(Color32::GRAY)
@@ -891,6 +925,13 @@ impl OperatorApp {
         };
 
         let ui_state = self.per_server_ui.entry(server_id.clone()).or_default();
+        poll_shadow_result(
+            ui_state,
+            &handle,
+            &mut self.config,
+            &self.config_path,
+            &mut self.global_status,
+        );
         if let Some(sid) = last_opened_console {
             ui_state.active_console_session = Some(sid);
         }
@@ -1490,6 +1531,86 @@ fn render_computers_tab(
     }
 }
 
+fn report_shadow_status(handle: &ServerConnectionHandle, status: &mut String, message: String) {
+    *status = message.clone();
+    if let Ok(mut state) = handle.state.write() {
+        state.last_status_message = Some(message);
+    }
+}
+
+fn poll_shadow_result(
+    ui_state: &mut PerServerUi,
+    handle: &ServerConnectionHandle,
+    config: &mut OperatorConfig,
+    config_path: &Path,
+    status: &mut String,
+) {
+    let Some(rx) = &ui_state.shadow_pending else {
+        return;
+    };
+    let result = match rx.try_recv() {
+        Ok(result) => result,
+        Err(std::sync::mpsc::TryRecvError::Empty) => return,
+        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+            ui_state.shadow_pending = None;
+            report_shadow_status(
+                handle,
+                status,
+                "Соединение закрыто до ответа RDP Shadow".into(),
+            );
+            return;
+        }
+    };
+    ui_state.shadow_pending = None;
+    let target = match result.and_then(|data| {
+        serde_json::from_value::<ShadowTarget>(data)
+            .map_err(|error| format!("неверный ответ сервера: {error}"))
+    }) {
+        Ok(target) => target,
+        Err(error) => {
+            report_shadow_status(
+                handle,
+                status,
+                format!("RDP Shadow не подготовлен: {error}"),
+            );
+            return;
+        }
+    };
+    match launch_rdp_shadow(
+        &target.ip,
+        target.session_id,
+        target.control,
+        &config.settings.rdp_username,
+        &config.settings.rdp_password,
+    ) {
+        Ok(saved_host) => {
+            if let Some(host) = saved_host {
+                if !config.settings.rdp_saved_hosts.iter().any(|ip| ip == &host) {
+                    config.settings.rdp_saved_hosts.push(host);
+                }
+                if let Err(error) = save_config(config_path, config) {
+                    report_shadow_status(
+                        handle,
+                        status,
+                        format!("mstsc запущен, но operator.toml не сохранён: {error}"),
+                    );
+                    return;
+                }
+            }
+            report_shadow_status(
+                handle,
+                status,
+                format!("RDP Shadow запущен для {}", target.agent_id),
+            );
+        }
+        Err(error) => report_shadow_status(
+            handle,
+            status,
+            format!("Не удалось запустить mstsc: {error}"),
+        ),
+    }
+}
+
 fn handle_hall_menu_action(
     ui_state: &mut PerServerUi,
     handle: &ServerConnectionHandle,
@@ -1509,7 +1630,25 @@ fn handle_hall_menu_action(
         }
     }
     match action {
-        HallMenuAction::ShadowView | HallMenuAction::ShadowControl => {}
+        HallMenuAction::ShadowView | HallMenuAction::ShadowControl => {
+            let agent_id = context_agent
+                .map(str::to_string)
+                .or_else(|| targets.first().cloned());
+            if let Some(agent_id) = agent_id {
+                let (tx, rx) = std::sync::mpsc::channel();
+                if let Ok(mut state) = handle.state.write() {
+                    state.last_status_message =
+                        Some(format!("Подготовка RDP Shadow для {agent_id}…"));
+                }
+                handle.send_action(ClientAction::RequestShadow {
+                    request_id: new_req_id(),
+                    agent_id,
+                    control: action == HallMenuAction::ShadowControl,
+                    reply: tx,
+                });
+                ui_state.shadow_pending = Some(rx);
+            }
+        }
         HallMenuAction::RemoteConsole => {
             if !targets.is_empty() {
                 ui_state.console_targets.extend(targets.iter().cloned());

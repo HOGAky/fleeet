@@ -534,6 +534,107 @@ pub fn supports_rdp_shadowing(agent: &AgentState) -> bool {
     !os.contains("home") && !os.contains("домаш")
 }
 
+#[derive(Debug, Default)]
+pub struct RdpCredentialCleanup {
+    pub cleared: usize,
+    pub errors: Vec<String>,
+}
+
+pub fn launch_rdp_shadow(
+    host: &str,
+    session_id: u32,
+    control: bool,
+    username: &str,
+    password: &str,
+) -> Result<Option<String>, String> {
+    let host = host.trim();
+    if host.is_empty() {
+        return Err("unknown target host".into());
+    }
+    if !is_lan_shadow_host(host) {
+        return Err("RDP Shadow is allowed only for LAN IPv4 targets".into());
+    }
+    if username.trim().is_empty() != password.is_empty() {
+        return Err("fill both RDP username and password or leave both empty".into());
+    }
+    let credential_host = if username.trim().is_empty() {
+        None
+    } else {
+        save_rdp_credential(host, username.trim(), password)?;
+        Some(host.to_string())
+    };
+    std::process::Command::new("mstsc.exe")
+        .args(mstsc_shadow_args(host, session_id, control))
+        .spawn()
+        .map_err(|error| format!("failed to launch mstsc.exe: {error}"))?;
+    Ok(credential_host)
+}
+
+pub fn clear_saved_rdp_credentials(hosts: &[String]) -> RdpCredentialCleanup {
+    let mut result = RdpCredentialCleanup::default();
+    for host in hosts {
+        match run_cmdkey(&[format!("/delete:TERMSRV/{host}")]) {
+            Ok(()) => result.cleared += 1,
+            Err(error) => result.errors.push(format!("{host}: {error}")),
+        }
+    }
+    result
+}
+
+#[cfg(windows)]
+fn save_rdp_credential(host: &str, username: &str, password: &str) -> Result<(), String> {
+    run_cmdkey(&[
+        format!("/generic:TERMSRV/{host}"),
+        format!("/user:{username}"),
+        format!("/pass:{password}"),
+    ])
+}
+
+#[cfg(not(windows))]
+fn save_rdp_credential(_host: &str, _username: &str, _password: &str) -> Result<(), String> {
+    Err("RDP credentials can be saved only on Windows".into())
+}
+
+fn is_lan_shadow_host(host: &str) -> bool {
+    host.parse::<std::net::Ipv4Addr>()
+        .map(|ip| ip.is_private() || ip.is_loopback() || ip.is_link_local())
+        .unwrap_or(false)
+}
+
+fn mstsc_shadow_args(host: &str, session_id: u32, control: bool) -> Vec<String> {
+    let mut args = vec![
+        format!("/v:{host}"),
+        format!("/shadow:{session_id}"),
+        "/noConsentPrompt".to_string(),
+    ];
+    if control {
+        args.push("/control".to_string());
+    }
+    args
+}
+
+#[cfg(windows)]
+fn run_cmdkey(args: &[String]) -> Result<(), String> {
+    let mut command = std::process::Command::new("cmdkey.exe");
+    command.args(args);
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    use std::os::windows::process::CommandExt;
+    command.creation_flags(CREATE_NO_WINDOW);
+    let output = command
+        .output()
+        .map_err(|error| format!("failed to run cmdkey.exe: {error}"))?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&output.stderr).trim().to_string())
+    }
+}
+
+#[cfg(not(windows))]
+fn run_cmdkey(_args: &[String]) -> Result<(), String> {
+    Err("cmdkey is available only on Windows".into())
+}
+
 fn map_width(columns: i32) -> f32 {
     MAP_PADDING * 2.0 + columns as f32 * TILE_WIDTH + (columns - 1).max(0) as f32 * TILE_GAP
 }
@@ -864,6 +965,28 @@ mod tests {
         assert!(!supports_rdp_shadowing(&pc));
         pc.os = "Windows 11 Pro".into();
         assert!(supports_rdp_shadowing(&pc));
+    }
+
+    #[test]
+    fn shadow_launch_is_lan_only() {
+        assert!(is_lan_shadow_host("192.168.1.10"));
+        assert!(is_lan_shadow_host("10.0.0.5"));
+        assert!(!is_lan_shadow_host("8.8.8.8"));
+        assert!(!is_lan_shadow_host("pc-01"));
+    }
+
+    #[test]
+    fn builds_mstsc_shadow_arguments() {
+        assert_eq!(
+            mstsc_shadow_args("192.168.1.10", 7, true),
+            vec![
+                "/v:192.168.1.10",
+                "/shadow:7",
+                "/noConsentPrompt",
+                "/control"
+            ]
+        );
+        assert!(!mstsc_shadow_args("192.168.1.10", 7, false).contains(&"/control".to_string()));
     }
 
     #[test]

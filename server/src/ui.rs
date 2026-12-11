@@ -7,14 +7,14 @@ use chrono::Utc;
 use eframe::egui::{self, Color32, RichText, ScrollArea, TextEdit};
 use fleetcontrol_shared::{HallLayout, TaskStatus};
 use fleetcontrol_ui_kit::{
-    show_hall_map, view_mode_switcher, AgentViewMode, HallMapOptions, HallMapState, HallMenuAction,
-    HallTileEditor, HallZoneEditor,
+    clear_saved_rdp_credentials, launch_rdp_shadow, show_hall_map, view_mode_switcher,
+    AgentViewMode, HallMapOptions, HallMapState, HallMenuAction, HallTileEditor, HallZoneEditor,
 };
 use sha2::{Digest, Sha256};
 use std::io::Read;
 use tokio::runtime::Runtime;
 
-use crate::config::ServerConfig;
+use crate::config::{RdpSection, ServerConfig};
 use crate::net::{
     cancel_file_transfer, close_console, open_console, send_console_input, NetworkState,
 };
@@ -47,6 +47,9 @@ pub struct FleetControlApp {
     network: NetworkState,
     config: Arc<ServerConfig>,
     config_path: PathBuf,
+    rdp: RdpSection,
+    rdp_tx: Sender<RdpSection>,
+    rdp_rx: Receiver<RdpSection>,
     runtime: Runtime,
     tab: Tab,
     selected_agents: HashSet<String>,
@@ -123,12 +126,17 @@ impl FleetControlApp {
         let (file_tx, file_rx) = std::sync::mpsc::channel();
         let (admin_tx, admin_rx) = std::sync::mpsc::channel();
         let (file_info_tx, file_info_rx) = std::sync::mpsc::channel();
+        let (rdp_tx, rdp_rx) = std::sync::mpsc::channel();
         let default_timeout = config.execution.default_timeout_sec;
+        let rdp = config.rdp.clone();
         Self {
             shared,
             network,
             config,
             config_path,
+            rdp,
+            rdp_tx,
+            rdp_rx,
             runtime,
             tab: Tab::Computers,
             selected_agents: HashSet::new(),
@@ -681,7 +689,12 @@ impl FleetControlApp {
         let targets = self.hall_targets();
         match action {
             HallMenuAction::ShadowView | HallMenuAction::ShadowControl => {
-                self.status_message = "RDP Shadowing будет подключён следующей итерацией".into();
+                let target = context_agent
+                    .map(str::to_string)
+                    .or_else(|| targets.first().cloned());
+                if let Some(target) = target {
+                    self.start_shadow(target, action == HallMenuAction::ShadowControl);
+                }
             }
             HallMenuAction::RemoteConsole => self.open_hall_consoles(targets),
             HallMenuAction::OpenHandbook => self.tab = Tab::Bat,
@@ -715,6 +728,61 @@ impl FleetControlApp {
                     self.run_preset_by_id(preset_id, targets);
                 }
             }
+        }
+    }
+
+    fn start_shadow(&mut self, agent_id: String, control: bool) {
+        self.status_message = format!("Подготовка RDP Shadow для {agent_id}…");
+        let network = self.network.clone();
+        let config_path = self.config_path.clone();
+        let admin_tx = self.admin_tx.clone();
+        let rdp_tx = self.rdp_tx.clone();
+        let mut rdp = self.rdp.clone();
+        self.runtime.spawn(async move {
+            let status = match network
+                .prepare_shadow_with_origin(
+                    &agent_id,
+                    control,
+                    fleetcontrol_shared::DEFAULT_OPERATION_ORIGIN,
+                )
+                .await
+            {
+                Ok(target) => match launch_rdp_shadow(
+                    &target.ip,
+                    target.session_id,
+                    target.control,
+                    &rdp.username,
+                    &rdp.password,
+                ) {
+                    Ok(saved_host) => {
+                        if let Some(host) = saved_host {
+                            if !rdp.saved_hosts.iter().any(|saved| saved == &host) {
+                                rdp.saved_hosts.push(host);
+                            }
+                            match crate::config::update_rdp(&config_path, &rdp) {
+                                Ok(()) => {
+                                    let _ = rdp_tx.send(rdp);
+                                    format!("RDP Shadow запущен для {agent_id}; креды сохранены")
+                                }
+                                Err(error) => format!(
+                                    "RDP Shadow запущен для {agent_id}, но server.toml не обновлён: {error}"
+                                ),
+                            }
+                        } else {
+                            format!("RDP Shadow запущен для {agent_id}")
+                        }
+                    }
+                    Err(error) => format!("Не удалось запустить mstsc: {error}"),
+                },
+                Err(error) => format!("RDP Shadow не подготовлен для {agent_id}: {error}"),
+            };
+            let _ = admin_tx.send(status);
+        });
+    }
+
+    fn poll_rdp_updates(&mut self) {
+        while let Ok(rdp) = self.rdp_rx.try_recv() {
+            self.rdp = rdp;
         }
     }
 
@@ -2201,6 +2269,56 @@ impl FleetControlApp {
         });
         ui.label(RichText::new("Install key используется только для первичной регистрации новых ПК. Его ротация не влияет на уже подключённые агенты — у каждого постоянный токен.").color(Color32::YELLOW));
         ui.separator();
+        ui.heading("RDP Shadowing (локально)");
+        ui.label(RichText::new("Креды используются только cmdkey на этом ПК и не передаются операторам.").color(Color32::GRAY).small());
+        ui.horizontal(|ui| {
+            ui.label("Пользователь:");
+            ui.add(TextEdit::singleline(&mut self.rdp.username).desired_width(180.0));
+            ui.label("Пароль:");
+            ui.add(
+                TextEdit::singleline(&mut self.rdp.password)
+                    .password(true)
+                    .desired_width(180.0),
+            );
+            if ui.button("Сохранить").clicked() {
+                match crate::config::update_rdp(&self.config_path, &self.rdp) {
+                    Ok(()) => self.status_message = "RDP-креды сохранены локально".into(),
+                    Err(error) => {
+                        self.status_message = format!("Не удалось сохранить RDP-креды: {error}")
+                    }
+                }
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label(format!(
+                "Сохранённых TERMSRV-записей: {}",
+                self.rdp.saved_hosts.len()
+            ));
+            if ui
+                .add_enabled(
+                    !self.rdp.saved_hosts.is_empty(),
+                    egui::Button::new("Очистить сохранённые креды"),
+                )
+                .clicked()
+            {
+                let cleanup = clear_saved_rdp_credentials(&self.rdp.saved_hosts);
+                self.rdp.saved_hosts.clear();
+                match crate::config::update_rdp(&self.config_path, &self.rdp) {
+                    Ok(()) if cleanup.errors.is_empty() => {
+                        self.status_message =
+                            format!("Очищено TERMSRV-записей: {}", cleanup.cleared)
+                    }
+                    Ok(()) => {
+                        self.status_message =
+                            format!("Часть кредов не очищена: {}", cleanup.errors.join("; "))
+                    }
+                    Err(error) => {
+                        self.status_message = format!("Не удалось обновить server.toml: {error}")
+                    }
+                }
+            }
+        });
+        ui.separator();
         ui.heading("TLS-сертификат сервера");
         ui.horizontal(|ui| {
             ui.label("SHA-256 отпечаток:");
@@ -2408,6 +2526,7 @@ impl FleetControlApp {
 impl eframe::App for FleetControlApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_file_results();
+        self.poll_rdp_updates();
         // Периодическая очистка завершённых передач и старых консольных сессий.
         if let Ok(mut ui) = self.shared.write() {
             ui.prune_history();

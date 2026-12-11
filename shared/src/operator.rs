@@ -511,6 +511,11 @@ pub enum OperatorCommand {
         request_id: String,
         agent_id: AgentId,
     },
+    AgentShadow {
+        request_id: String,
+        agent_id: AgentId,
+        control: bool,
+    },
     ScanNetwork {
         request_id: String,
         prefix: String,

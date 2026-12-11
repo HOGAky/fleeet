@@ -18,6 +18,8 @@ pub struct ServerConfig {
     pub logging: LoggingSection,
     #[serde(default)]
     pub wol: WolSection,
+    #[serde(default)]
+    pub rdp: RdpSection,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -113,6 +115,16 @@ impl Default for WolSection {
             port: default_wol_port(),
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct RdpSection {
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub password: String,
+    #[serde(default)]
+    pub saved_hosts: Vec<String>,
 }
 
 fn default_true() -> bool {
@@ -213,6 +225,7 @@ impl Default for ServerConfig {
                 journal_file: default_journal(),
             },
             wol: WolSection::default(),
+            rdp: RdpSection::default(),
         }
     }
 }
@@ -318,6 +331,26 @@ pub fn update_install_key(path: &Path, new_key: &str) -> Result<()> {
     // Атомарная замена создаёт НОВЫЙ файл с ACL каталога, а не старого server.toml:
     // restrictive ACL надо применить заново, иначе install key становится читаемым
     // локальным пользователям после первой же ротации.
+    crate::tls::restrict_file_acl(path);
+    Ok(())
+}
+
+pub fn update_rdp(path: &Path, rdp: &RdpSection) -> Result<()> {
+    let text = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+    let mut value: toml::Value =
+        toml::from_str(&text).with_context(|| format!("parse {}", path.display()))?;
+    let table = value
+        .as_table_mut()
+        .context("server config is not a toml table")?;
+    table.insert(
+        "rdp".to_string(),
+        toml::Value::try_from(rdp).context("serialize rdp section")?,
+    );
+    let serialized = toml::to_string_pretty(&value).context("serialize config")?;
+    let temp_path = path.with_extension("toml.tmp");
+    fs::write(&temp_path, &serialized).with_context(|| format!("write {}", temp_path.display()))?;
+    fs::rename(&temp_path, path)
+        .with_context(|| format!("replace {} with updated config", path.display()))?;
     crate::tls::restrict_file_acl(path);
     Ok(())
 }

@@ -61,6 +61,14 @@ pub struct RunBatAction {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShadowTarget {
+    pub agent_id: AgentId,
+    pub ip: String,
+    pub session_id: u32,
+    pub control: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AfterAction {
     RunBat(RunBatAction),
@@ -121,6 +129,18 @@ pub enum Message {
         #[serde(default)]
         arguments: Vec<String>,
         timeout_sec: u64,
+    },
+    ShadowPrepare {
+        command_id: CommandId,
+        control: bool,
+    },
+    ShadowPrepareResult {
+        command_id: CommandId,
+        ok: bool,
+        #[serde(default)]
+        session_id: Option<u32>,
+        #[serde(default)]
+        error: Option<String>,
     },
     BatResult {
         command_id: CommandId,
@@ -318,6 +338,34 @@ mod tests {
             } => {
                 assert_eq!(active_session_id, Some(3));
                 assert_eq!(os.as_deref(), Some("Windows 11 Pro"));
+            }
+            other => panic!("unexpected message: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn shadow_prepare_roundtrip() {
+        let request = Message::ShadowPrepare {
+            command_id: "shadow-1".into(),
+            control: true,
+        };
+        let decoded = Message::decode(&request.encode().unwrap()).unwrap();
+        match decoded {
+            Message::ShadowPrepare { control, .. } => assert!(control),
+            other => panic!("unexpected message: {other:?}"),
+        }
+
+        let result = Message::ShadowPrepareResult {
+            command_id: "shadow-1".into(),
+            ok: true,
+            session_id: Some(7),
+            error: None,
+        };
+        let decoded = Message::decode(&result.encode().unwrap()).unwrap();
+        match decoded {
+            Message::ShadowPrepareResult { ok, session_id, .. } => {
+                assert!(ok);
+                assert_eq!(session_id, Some(7));
             }
             other => panic!("unexpected message: {other:?}"),
         }

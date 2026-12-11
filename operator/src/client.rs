@@ -295,6 +295,12 @@ impl RemoteServerState {
 
 pub enum ClientAction {
     SendCommand(OperatorCommand),
+    RequestShadow {
+        request_id: String,
+        agent_id: String,
+        control: bool,
+        reply: std::sync::mpsc::Sender<Result<serde_json::Value, String>>,
+    },
     UploadAndSendFile {
         local_path: PathBuf,
         targets: Vec<String>,
@@ -698,6 +704,10 @@ async fn connect_and_run_once(
     }
 
     let pending_acks: PendingAcks = Arc::new(std::sync::Mutex::new(HashMap::new()));
+    let mut shadow_waiters: HashMap<
+        String,
+        std::sync::mpsc::Sender<Result<serde_json::Value, String>>,
+    > = HashMap::new();
     let mut ping_interval = tokio::time::interval(Duration::from_secs(HEARTBEAT_INTERVAL_SECS));
     ping_interval.tick().await;
     let mut last_inbound = tokio::time::Instant::now();
@@ -735,6 +745,24 @@ async fn connect_and_run_once(
                             }
                         }
                         if let Ok(encoded) = (OperatorMessage::Command { command: cmd }).encode() {
+                            if outbound_tx.send(encoded).await.is_err() {
+                                break SessionEnd::Disconnected("канал записи закрыт".into());
+                            }
+                        }
+                    }
+                    Some(ClientAction::RequestShadow {
+                        request_id,
+                        agent_id,
+                        control,
+                        reply,
+                    }) => {
+                        shadow_waiters.insert(request_id.clone(), reply);
+                        let command = OperatorCommand::AgentShadow {
+                            request_id,
+                            agent_id,
+                            control,
+                        };
+                        if let Ok(encoded) = (OperatorMessage::Command { command }).encode() {
                             if outbound_tx.send(encoded).await.is_err() {
                                 break SessionEnd::Disconnected("канал записи закрыт".into());
                             }
@@ -889,6 +917,15 @@ async fn connect_and_run_once(
                         error,
                         data,
                     } => {
+                        if let Some(reply) = shadow_waiters.remove(&request_id) {
+                            let result = if ok {
+                                data.ok_or_else(|| "пустой ответ сервера".to_string())
+                            } else {
+                                Err(error.unwrap_or_else(|| "ошибка выполнения".into()))
+                            };
+                            let _ = reply.send(result);
+                            continue;
+                        }
                         let waiter = pending_acks
                             .lock()
                             .ok()

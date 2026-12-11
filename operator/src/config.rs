@@ -20,6 +20,12 @@ pub struct OperatorSettings {
     pub background_idle_minutes: u64,
     #[serde(default = "default_client_name")]
     pub client_name: String,
+    #[serde(default)]
+    pub rdp_username: String,
+    #[serde(default)]
+    pub rdp_password: String,
+    #[serde(default)]
+    pub rdp_saved_hosts: Vec<String>,
 }
 
 impl Default for OperatorSettings {
@@ -27,6 +33,9 @@ impl Default for OperatorSettings {
         Self {
             background_idle_minutes: default_background_idle_minutes(),
             client_name: default_client_name(),
+            rdp_username: String::new(),
+            rdp_password: String::new(),
+            rdp_saved_hosts: Vec::new(),
         }
     }
 }

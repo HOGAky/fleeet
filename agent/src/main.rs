@@ -6,6 +6,7 @@ mod exec;
 mod net;
 mod security;
 mod service;
+mod shadow;
 mod tls;
 
 use std::path::PathBuf;

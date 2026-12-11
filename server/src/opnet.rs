@@ -1483,6 +1483,20 @@ async fn dispatch_command(
             let res = wake_agent_with_origin(state, &agent_id, origin);
             (vec![ack_from_result(request_id, res, None)], None)
         }
+        OperatorCommand::AgentShadow {
+            request_id,
+            agent_id,
+            control,
+        } => {
+            let result = state
+                .prepare_shadow_with_origin(&agent_id, control, origin)
+                .await;
+            let (res, data) = match result {
+                Ok(target) => (Ok(()), Some(serde_json::to_value(target).unwrap())),
+                Err(error) => (Err(error), None),
+            };
+            (vec![ack_from_result(request_id, res, data)], None)
+        }
         OperatorCommand::ScanNetwork { request_id, prefix } => {
             let agent_ips: Vec<Ipv4Addr> = state
                 .ui
