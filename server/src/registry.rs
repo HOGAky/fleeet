@@ -31,6 +31,12 @@ pub struct AgentRecord {
     /// Пользовательская метка ПК («ряд 1, место 3» и т.п.) — задаётся администратором
     /// в GUI, хранится только на сервере. Пустая = не задана, показывается agent_id.
     pub display_name: String,
+    pub display_number: Option<String>,
+    pub zone_name: Option<String>,
+    pub grid_x: Option<i32>,
+    pub grid_y: Option<i32>,
+    pub notes: Option<String>,
+    pub active_session_id: Option<u32>,
 }
 
 #[derive(Clone)]
@@ -84,6 +90,16 @@ impl Registry {
             "ALTER TABLE agents ADD COLUMN display_name TEXT NOT NULL DEFAULT ''",
             [],
         );
+        for migration in [
+            "ALTER TABLE agents ADD COLUMN display_number TEXT",
+            "ALTER TABLE agents ADD COLUMN zone_name TEXT",
+            "ALTER TABLE agents ADD COLUMN grid_x INTEGER",
+            "ALTER TABLE agents ADD COLUMN grid_y INTEGER",
+            "ALTER TABLE agents ADD COLUMN notes TEXT",
+            "ALTER TABLE agents ADD COLUMN active_session_id INTEGER",
+        ] {
+            let _ = connection.execute(migration, []);
+        }
         Ok(Self {
             connection: Arc::new(Mutex::new(connection)),
         })
@@ -95,8 +111,8 @@ impl Registry {
             .lock()
             .map_err(|_| anyhow::anyhow!("registry lock poisoned"))?;
         connection.execute(
-            "INSERT INTO agents(agent_id, token_hash, hostname, mac_address, last_ip, agent_version, os, status, created_at, last_seen, display_name)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+            "INSERT INTO agents(agent_id, token_hash, hostname, mac_address, last_ip, agent_version, os, status, created_at, last_seen, display_name, display_number, zone_name, grid_x, grid_y, notes, active_session_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
              ON CONFLICT(agent_id) DO UPDATE SET
                 token_hash=excluded.token_hash,
                 hostname=excluded.hostname,
@@ -118,6 +134,12 @@ impl Registry {
                 record.created_at.to_rfc3339(),
                 record.last_seen.map(|time| time.to_rfc3339()),
                 record.display_name,
+                record.display_number,
+                record.zone_name,
+                record.grid_x,
+                record.grid_y,
+                record.notes,
+                record.active_session_id,
             ],
         )
         .context("upsert agent registry record")?;
@@ -158,7 +180,7 @@ impl Registry {
         let connection = self.connection.lock().ok()?;
         connection
             .query_row(
-                "SELECT agent_id, token_hash, hostname, mac_address, last_ip, agent_version, os, status, created_at, last_seen, display_name
+                "SELECT agent_id, token_hash, hostname, mac_address, last_ip, agent_version, os, status, created_at, last_seen, display_name, display_number, zone_name, grid_x, grid_y, notes, active_session_id
                  FROM agents WHERE agent_id=?1",
                 params![agent_id],
                 record_from_row,
@@ -171,7 +193,7 @@ impl Registry {
             return Vec::new();
         };
         let mut stmt = match connection.prepare(
-            "SELECT agent_id, token_hash, hostname, mac_address, last_ip, agent_version, os, status, created_at, last_seen, display_name
+            "SELECT agent_id, token_hash, hostname, mac_address, last_ip, agent_version, os, status, created_at, last_seen, display_name, display_number, zone_name, grid_x, grid_y, notes, active_session_id
              FROM agents ORDER BY agent_id",
         ) {
             Ok(stmt) => stmt,
@@ -196,6 +218,58 @@ impl Registry {
                 params![agent_id, trimmed],
             )
             .context("update agent display name")?;
+        if affected == 0 {
+            anyhow::bail!("agent {agent_id} not found in registry");
+        }
+        Ok(())
+    }
+
+    pub fn update_heartbeat(
+        &self,
+        agent_id: &str,
+        active_session_id: Option<u32>,
+        os: Option<&str>,
+    ) -> Result<()> {
+        let os = clean_optional_text(os, 128);
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|_| anyhow::anyhow!("registry lock poisoned"))?;
+        let affected = connection
+            .execute(
+                "UPDATE agents SET active_session_id=?2, os=COALESCE(?3, os) WHERE agent_id=?1",
+                params![agent_id, active_session_id, os],
+            )
+            .context("update agent heartbeat state")?;
+        if affected == 0 {
+            anyhow::bail!("agent {agent_id} not found in registry");
+        }
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub fn set_hall_layout(
+        &self,
+        agent_id: &str,
+        display_number: Option<&str>,
+        zone_name: Option<&str>,
+        grid_x: Option<i32>,
+        grid_y: Option<i32>,
+        notes: Option<&str>,
+    ) -> Result<()> {
+        let display_number = clean_optional_text(display_number, 32);
+        let zone_name = clean_optional_text(zone_name, 64);
+        let notes = clean_optional_text(notes, 256);
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|_| anyhow::anyhow!("registry lock poisoned"))?;
+        let affected = connection
+            .execute(
+                "UPDATE agents SET display_number=?2, zone_name=?3, grid_x=?4, grid_y=?5, notes=?6 WHERE agent_id=?1",
+                params![agent_id, display_number, zone_name, grid_x, grid_y, notes],
+            )
+            .context("update agent hall layout")?;
         if affected == 0 {
             anyhow::bail!("agent {agent_id} not found in registry");
         }
@@ -421,6 +495,20 @@ impl Registry {
     }
 }
 
+fn clean_optional_text(value: Option<&str>, max_chars: usize) -> Option<String> {
+    let cleaned: String = value?
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .take(max_chars)
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
 fn operator_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<OperatorRecord> {
     let created_at: String = row.get(3)?;
     let last_seen: Option<String> = row.get(4)?;
@@ -451,6 +539,12 @@ fn record_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentRecord> {
         created_at: parse_time(&created_at),
         last_seen: last_seen.map(|value| parse_time(&value)),
         display_name: row.get(10).unwrap_or_default(),
+        display_number: row.get(11).unwrap_or_default(),
+        zone_name: row.get(12).unwrap_or_default(),
+        grid_x: row.get(13).unwrap_or_default(),
+        grid_y: row.get(14).unwrap_or_default(),
+        notes: row.get(15).unwrap_or_default(),
+        active_session_id: row.get(16).unwrap_or_default(),
     })
 }
 
@@ -485,6 +579,12 @@ mod tests {
             created_at: Utc::now(),
             last_seen: None,
             display_name: String::new(),
+            display_number: None,
+            zone_name: None,
+            grid_x: None,
+            grid_y: None,
+            notes: None,
+            active_session_id: None,
         };
         registry.upsert_enrolled(&record).unwrap();
         let loaded = registry.get("pc-test").unwrap();
@@ -521,8 +621,103 @@ mod tests {
         registry.upsert_enrolled(&record).unwrap();
         // ON CONFLICT не трогает display_name: метка администратора переживает re-enrollment.
         assert_eq!(registry.get("pc-test").unwrap().display_name, "ряд 2");
+        registry
+            .set_hall_layout(
+                "pc-test",
+                Some(" 07 "),
+                Some("Общий зал"),
+                Some(2),
+                Some(3),
+                Some("у окна"),
+            )
+            .unwrap();
+        registry
+            .update_heartbeat("pc-test", Some(5), Some("Windows 11 Pro"))
+            .unwrap();
+        let loaded = registry.get("pc-test").unwrap();
+        assert_eq!(loaded.display_number.as_deref(), Some("07"));
+        assert_eq!(loaded.zone_name.as_deref(), Some("Общий зал"));
+        assert_eq!(loaded.grid_x, Some(2));
+        assert_eq!(loaded.grid_y, Some(3));
+        assert_eq!(loaded.notes.as_deref(), Some("у окна"));
+        assert_eq!(loaded.active_session_id, Some(5));
+        assert_eq!(loaded.os, "Windows 11 Pro");
+        registry.upsert_enrolled(&record).unwrap();
+        let loaded = registry.get("pc-test").unwrap();
+        assert_eq!(loaded.display_number.as_deref(), Some("07"));
+        assert_eq!(loaded.zone_name.as_deref(), Some("Общий зал"));
+        assert_eq!(loaded.grid_x, Some(2));
+        assert_eq!(loaded.grid_y, Some(3));
+        assert_eq!(loaded.notes.as_deref(), Some("у окна"));
         registry.remove("pc-test").unwrap();
         assert!(registry.get("pc-test").is_none());
+        drop(registry);
+        std::fs::remove_file(&path).ok();
+        std::fs::remove_file(path.with_extension("db-shm")).ok();
+        std::fs::remove_file(path.with_extension("db-wal")).ok();
+    }
+
+    #[test]
+    fn legacy_registry_migrates_hall_fields() {
+        let path = std::env::temp_dir().join(format!(
+            "fleetcontrol-registry-migration-test-{}.db",
+            uuid::Uuid::new_v4()
+        ));
+        {
+            let connection = Connection::open(&path).unwrap();
+            connection
+                .execute_batch(
+                    "CREATE TABLE agents (
+                        agent_id TEXT PRIMARY KEY,
+                        token_hash TEXT,
+                        hostname TEXT NOT NULL DEFAULT '',
+                        mac_address TEXT,
+                        last_ip TEXT NOT NULL DEFAULT '',
+                        agent_version TEXT NOT NULL DEFAULT '',
+                        os TEXT NOT NULL DEFAULT '',
+                        status TEXT NOT NULL DEFAULT 'pending',
+                        created_at TEXT NOT NULL,
+                        last_seen TEXT
+                    );
+                    INSERT INTO agents(agent_id, token_hash, hostname, last_ip, agent_version, os, status, created_at)
+                    VALUES ('pc-legacy', 'hash', 'LEGACY-PC', '192.168.1.20', '1.0.0', 'Windows 10', 'active', '2026-01-01T00:00:00Z');",
+                )
+                .unwrap();
+        }
+
+        let registry = Registry::open(&path).unwrap();
+        let loaded = registry.get("pc-legacy").unwrap();
+        assert_eq!(loaded.hostname, "LEGACY-PC");
+        assert!(loaded.display_name.is_empty());
+        assert!(loaded.display_number.is_none());
+        assert!(loaded.zone_name.is_none());
+        assert!(loaded.grid_x.is_none());
+        assert!(loaded.grid_y.is_none());
+        assert!(loaded.notes.is_none());
+        assert!(loaded.active_session_id.is_none());
+
+        registry
+            .set_hall_layout(
+                "pc-legacy",
+                Some("01"),
+                Some("VIP 1"),
+                Some(4),
+                Some(5),
+                Some("migration"),
+            )
+            .unwrap();
+        registry
+            .update_heartbeat("pc-legacy", Some(2), Some("Windows 10 Pro"))
+            .unwrap();
+        let loaded = registry.get("pc-legacy").unwrap();
+        assert_eq!(loaded.display_number.as_deref(), Some("01"));
+        assert_eq!(loaded.zone_name.as_deref(), Some("VIP 1"));
+        assert_eq!(loaded.grid_x, Some(4));
+        assert_eq!(loaded.grid_y, Some(5));
+        assert_eq!(loaded.notes.as_deref(), Some("migration"));
+        assert_eq!(loaded.active_session_id, Some(2));
+        assert_eq!(loaded.os, "Windows 10 Pro");
+
         drop(registry);
         std::fs::remove_file(&path).ok();
         std::fs::remove_file(path.with_extension("db-shm")).ok();

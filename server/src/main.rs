@@ -149,6 +149,12 @@ fn main() -> Result<()> {
                     last_result: None,
                     waking_since: None,
                     display_name: record.display_name,
+                    display_number: record.display_number,
+                    zone_name: record.zone_name,
+                    grid_x: record.grid_x,
+                    grid_y: record.grid_y,
+                    notes: record.notes,
+                    active_session_id: record.active_session_id,
                 },
             );
         }

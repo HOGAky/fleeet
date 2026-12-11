@@ -282,13 +282,14 @@ async fn connect_once(
         None
     };
 
+    let os = os_version();
     let register = Message::Register {
         protocol_version: PROTOCOL_VERSION,
         agent_id: config.agent.id.clone(),
         hostname: hostname(),
         ip: connection_ip,
         agent_version: env!("CARGO_PKG_VERSION").into(),
-        os: os_version(),
+        os: os.clone(),
         token: stored_token.clone(),
         install_key,
         mac_address: mac_address(),
@@ -372,7 +373,11 @@ async fn connect_once(
                 }
             }
             _ = heartbeat.tick() => {
-                let _ = send_message(&outbound, &Message::Heartbeat { agent_id: config.agent.id.clone() }).await;
+                let _ = send_message(&outbound, &Message::Heartbeat {
+                    agent_id: config.agent.id.clone(),
+                    active_session_id: active_console_session_id(),
+                    os: Some(os.clone()),
+                }).await;
             }
             _ = watchdog.tick() => {
                 // Детект «мёртвого» соединения: сервер отвечает Pong на каждый heartbeat,
@@ -1066,6 +1071,18 @@ fn hostname() -> String {
 
 fn os_version() -> String {
     os_info::get().to_string()
+}
+
+#[cfg(windows)]
+fn active_console_session_id() -> Option<u32> {
+    let session_id =
+        unsafe { windows_sys::Win32::System::RemoteDesktop::WTSGetActiveConsoleSessionId() };
+    (session_id != u32::MAX).then_some(session_id)
+}
+
+#[cfg(not(windows))]
+fn active_console_session_id() -> Option<u32> {
+    None
 }
 
 fn local_ip() -> Option<String> {

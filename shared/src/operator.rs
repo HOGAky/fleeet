@@ -57,6 +57,18 @@ pub struct AgentState {
     pub waking_since: Option<DateTime<Utc>>,
     #[serde(default)]
     pub display_name: String,
+    #[serde(default)]
+    pub display_number: Option<String>,
+    #[serde(default)]
+    pub zone_name: Option<String>,
+    #[serde(default)]
+    pub grid_x: Option<i32>,
+    #[serde(default)]
+    pub grid_y: Option<i32>,
+    #[serde(default)]
+    pub notes: Option<String>,
+    #[serde(default)]
+    pub active_session_id: Option<u32>,
 }
 
 impl AgentState {
@@ -603,6 +615,43 @@ mod tests {
                 command: OperatorCommand::AgentSetDisplayName { .. }
             }
         ));
+    }
+
+    #[test]
+    fn agent_state_hall_fields_default_for_old_peers() {
+        let raw = r#"{
+            "agent_id": "pc-1",
+            "hostname": "PC-1",
+            "ip": "192.168.1.10",
+            "agent_version": "1.0.0",
+            "os": "Windows 11 Pro",
+            "status": "active",
+            "online": true
+        }"#;
+        let state: AgentState = serde_json::from_str(raw).unwrap();
+        assert!(state.display_number.is_none());
+        assert!(state.zone_name.is_none());
+        assert!(state.grid_x.is_none());
+        assert!(state.grid_y.is_none());
+        assert!(state.notes.is_none());
+        assert!(state.active_session_id.is_none());
+        assert_eq!(state.display_name, "");
+
+        let mut updated = state;
+        updated.display_number = Some("01".into());
+        updated.zone_name = Some("Общий зал".into());
+        updated.grid_x = Some(2);
+        updated.grid_y = Some(3);
+        updated.notes = Some("у окна".into());
+        updated.active_session_id = Some(7);
+        let encoded = serde_json::to_string(&updated).unwrap();
+        let decoded: AgentState = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.display_number.as_deref(), Some("01"));
+        assert_eq!(decoded.zone_name.as_deref(), Some("Общий зал"));
+        assert_eq!(decoded.grid_x, Some(2));
+        assert_eq!(decoded.grid_y, Some(3));
+        assert_eq!(decoded.notes.as_deref(), Some("у окна"));
+        assert_eq!(decoded.active_session_id, Some(7));
     }
 
     #[test]

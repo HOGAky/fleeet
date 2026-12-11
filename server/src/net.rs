@@ -789,6 +789,7 @@ where
             ) {
                 tracing::error!(%error, %agent_id, "registry touch failed after enrollment");
             }
+            let registry_record = state.registry.get(&agent_id);
             if let Ok(mut ui) = state.ui.write() {
                 // Метку администратора не затираем: при re-enrollment она должна выжить.
                 let preserved_name = ui
@@ -813,6 +814,20 @@ where
                         last_result: None,
                         waking_since: None,
                         display_name: preserved_name,
+                        display_number: registry_record
+                            .as_ref()
+                            .and_then(|record| record.display_number.clone()),
+                        zone_name: registry_record
+                            .as_ref()
+                            .and_then(|record| record.zone_name.clone()),
+                        grid_x: registry_record.as_ref().and_then(|record| record.grid_x),
+                        grid_y: registry_record.as_ref().and_then(|record| record.grid_y),
+                        notes: registry_record
+                            .as_ref()
+                            .and_then(|record| record.notes.clone()),
+                        active_session_id: registry_record
+                            .as_ref()
+                            .and_then(|record| record.active_session_id),
                     },
                 );
             }
@@ -868,6 +883,12 @@ where
             created_at: Utc::now(),
             last_seen: Some(Utc::now()),
             display_name: String::new(),
+            display_number: None,
+            zone_name: None,
+            grid_x: None,
+            grid_y: None,
+            notes: None,
+            active_session_id: None,
         });
         if let Err(error) = upsert_result {
             tracing::error!(%error, %agent_id, "registry upsert failed for legacy agent");
@@ -961,6 +982,20 @@ where
                     .as_ref()
                     .map(|record| record.display_name.clone())
                     .unwrap_or_default(),
+                display_number: registry_record
+                    .as_ref()
+                    .and_then(|record| record.display_number.clone()),
+                zone_name: registry_record
+                    .as_ref()
+                    .and_then(|record| record.zone_name.clone()),
+                grid_x: registry_record.as_ref().and_then(|record| record.grid_x),
+                grid_y: registry_record.as_ref().and_then(|record| record.grid_y),
+                notes: registry_record
+                    .as_ref()
+                    .and_then(|record| record.notes.clone()),
+                active_session_id: registry_record
+                    .as_ref()
+                    .and_then(|record| record.active_session_id),
             },
         );
     }
@@ -1136,7 +1171,54 @@ fn cleanup_connection(state: &NetworkState, agent_id: &str, connection_id: &str)
 
 async fn handle_agent_message(state: &NetworkState, agent_id: &str, message: Message) {
     match message {
-        Message::Heartbeat { agent_id: _ } => {
+        Message::Heartbeat {
+            active_session_id,
+            os,
+            ..
+        } => {
+            let os = os.and_then(|value| {
+                let cleaned: String = value
+                    .chars()
+                    .filter(|ch| !ch.is_control())
+                    .take(128)
+                    .collect();
+                let trimmed = cleaned.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                }
+            });
+            let changed = if let Ok(mut ui) = state.ui.write() {
+                if let Some(agent) = ui.agents.get_mut(agent_id) {
+                    let mut changed = false;
+                    if agent.active_session_id != active_session_id {
+                        agent.active_session_id = active_session_id;
+                        changed = true;
+                    }
+                    if let Some(os) = os.as_deref() {
+                        if agent.os != os {
+                            agent.os = os.to_string();
+                            changed = true;
+                        }
+                    }
+                    changed
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if changed {
+                if let Err(error) =
+                    state
+                        .registry
+                        .update_heartbeat(agent_id, active_session_id, os.as_deref())
+                {
+                    tracing::warn!(%agent_id, %error, "registry heartbeat update failed");
+                }
+                state.emit_agent_by_id(agent_id);
+            }
             // Подтверждаем живость соединения, чтобы агент мог детектировать «мёртвый» сокет.
             if state.is_online(agent_id) {
                 let _ = state.send_message(agent_id, &Message::Pong).await;
@@ -1866,6 +1948,12 @@ fn authenticate(
             created_at: Utc::now(),
             last_seen: None,
             display_name: String::new(),
+            display_number: None,
+            zone_name: None,
+            grid_x: None,
+            grid_y: None,
+            notes: None,
+            active_session_id: None,
         })
     };
     if let Err(error) = write_result {

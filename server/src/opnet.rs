@@ -2117,6 +2117,12 @@ mod tests {
                     last_result: None,
                     waking_since: None,
                     display_name: String::new(),
+                    display_number: None,
+                    zone_name: None,
+                    grid_x: None,
+                    grid_y: None,
+                    notes: None,
+                    active_session_id: None,
                 },
             );
         }

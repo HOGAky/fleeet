@@ -99,6 +99,10 @@ pub enum Message {
     },
     Heartbeat {
         agent_id: AgentId,
+        #[serde(default)]
+        active_session_id: Option<u32>,
+        #[serde(default)]
+        os: Option<String>,
     },
     Pong,
     TokenRotate {
@@ -282,6 +286,41 @@ mod tests {
         assert!(encoded.ends_with('\n'));
         let decoded = Message::decode(&encoded).unwrap();
         assert!(matches!(decoded, Message::RunBat { .. }));
+    }
+
+    #[test]
+    fn heartbeat_defaults_and_roundtrip() {
+        let legacy: Message =
+            serde_json::from_str(r#"{"type":"heartbeat","agent_id":"pc-1"}"#).unwrap();
+        match legacy {
+            Message::Heartbeat {
+                active_session_id,
+                os,
+                ..
+            } => {
+                assert_eq!(active_session_id, None);
+                assert_eq!(os, None);
+            }
+            other => panic!("unexpected message: {other:?}"),
+        }
+
+        let msg = Message::Heartbeat {
+            agent_id: "pc-1".into(),
+            active_session_id: Some(3),
+            os: Some("Windows 11 Pro".into()),
+        };
+        let decoded = Message::decode(&msg.encode().unwrap()).unwrap();
+        match decoded {
+            Message::Heartbeat {
+                active_session_id,
+                os,
+                ..
+            } => {
+                assert_eq!(active_session_id, Some(3));
+                assert_eq!(os.as_deref(), Some("Windows 11 Pro"));
+            }
+            other => panic!("unexpected message: {other:?}"),
+        }
     }
 
     #[test]
