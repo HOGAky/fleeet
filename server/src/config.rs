@@ -266,9 +266,13 @@ pub fn load_or_create(path: &Path) -> Result<ServerConfig> {
         let serialized =
             toml::to_string_pretty(&config).context("serialize default server config")?;
         fs::write(path, serialized).with_context(|| format!("write {}", path.display()))?;
+        crate::tls::restrict_file_acl(path);
         validate_config(&config)?;
         return Ok(config);
     }
+    // Конфиг содержит install key и RDP-пароль: даже если файл создан давно
+    // без ограничений, при каждом запуске восстанавливаем restrictive ACL.
+    crate::tls::restrict_file_acl(path);
     let text = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
     let config: ServerConfig =
         toml::from_str(&text).with_context(|| format!("parse {}", path.display()))?;
