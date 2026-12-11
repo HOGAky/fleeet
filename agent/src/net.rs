@@ -1,7 +1,9 @@
 use anyhow::{Context, Result};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use chrono::Utc;
-use fleetcontrol_shared::{AfterAction, Message, TaskStatus, PROTOCOL_VERSION};
+use fleetcontrol_shared::{
+    clamp_screen_params, AfterAction, Message, TaskStatus, PROTOCOL_VERSION,
+};
 use futures_util::StreamExt;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -498,6 +500,72 @@ async fn handle_message(
                     },
                 };
                 let _ = send_message(&outbound, &message).await;
+            });
+        }
+        Message::ScreenStart {
+            fps,
+            quality,
+            scale,
+            control,
+        } => {
+            let (fps, quality, scale) = clamp_screen_params(fps, quality, scale);
+            tracing::warn!(
+                fps,
+                quality,
+                scale,
+                control,
+                "screen stream requested before worker implementation"
+            );
+            let outbound = outbound.clone();
+            tokio::spawn(async move {
+                let _ = send_message(
+                    &outbound,
+                    &Message::ScreenError {
+                        message: "screen streaming is not implemented in this agent build".into(),
+                    },
+                )
+                .await;
+            });
+        }
+        Message::ScreenUpdate {
+            fps,
+            quality,
+            scale,
+        } => {
+            let _ = clamp_screen_params(fps, quality, scale);
+            let outbound = outbound.clone();
+            tokio::spawn(async move {
+                let _ = send_message(
+                    &outbound,
+                    &Message::ScreenError {
+                        message: "screen streaming is not implemented in this agent build".into(),
+                    },
+                )
+                .await;
+            });
+        }
+        Message::ScreenInput { .. } => {
+            let outbound = outbound.clone();
+            tokio::spawn(async move {
+                let _ = send_message(
+                    &outbound,
+                    &Message::ScreenError {
+                        message: "screen input is not implemented in this agent build".into(),
+                    },
+                )
+                .await;
+            });
+        }
+        Message::ScreenStop => {
+            let outbound = outbound.clone();
+            tokio::spawn(async move {
+                let _ = send_message(
+                    &outbound,
+                    &Message::ScreenStopped {
+                        reason: "screen streaming is not implemented in this agent build".into(),
+                    },
+                )
+                .await;
             });
         }
         Message::FileBegin {
@@ -1087,6 +1155,20 @@ async fn send_message(outbound: &mpsc::Sender<String>, message: &Message) -> Res
     Ok(())
 }
 
+/// Lossy-очередь только для screen frames. Два слота маленького agent outbound
+/// канала всегда остаются под heartbeat, результаты задач и консоль.
+#[allow(dead_code)]
+fn try_send_lossy_message(outbound: &mpsc::Sender<String>, message: &Message) -> bool {
+    const CONTROL_RESERVED_SLOTS: usize = 2;
+    if outbound.capacity() <= CONTROL_RESERVED_SLOTS {
+        return false;
+    }
+    let Ok(encoded) = message.encode() else {
+        return false;
+    };
+    outbound.try_send(encoded).is_ok()
+}
+
 fn hostname() -> String {
     std::env::var("COMPUTERNAME").unwrap_or_else(|_| "unknown".into())
 }
@@ -1243,4 +1325,25 @@ fn mac_address_getmac() -> Option<String> {
 #[cfg(not(windows))]
 fn mac_address_getmac() -> Option<String> {
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lossy_sender_drops_frame_but_preserves_control_capacity() {
+        let (tx, _rx) = mpsc::channel(4);
+        let frame = Message::ScreenFrame {
+            frame_seq: 1,
+            width: 1280,
+            height: 720,
+            jpeg_base64: "anBlZw".into(),
+            captured_ms: 1,
+        };
+        assert!(try_send_lossy_message(&tx, &frame));
+        assert!(try_send_lossy_message(&tx, &frame));
+        assert!(!try_send_lossy_message(&tx, &frame));
+        assert!(tx.try_send(Message::Pong.encode().unwrap()).is_ok());
+    }
 }

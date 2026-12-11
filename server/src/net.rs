@@ -2,10 +2,11 @@ use anyhow::{Context, Result};
 use chrono::Utc;
 use dashmap::DashMap;
 use fleetcontrol_shared::{
-    HallLayout, InstallerShareInfo, Message, OperatorEvent, ShadowTarget, TaskStatus,
-    DEFAULT_OPERATION_ORIGIN, PROTOCOL_VERSION,
+    clamp_screen_params, HallLayout, InstallerShareInfo, Message, OperatorEvent, RemoteInputEvent,
+    ScreenFrame, ShadowTarget, TaskStatus, DEFAULT_OPERATION_ORIGIN, PROTOCOL_VERSION,
 };
 use futures_util::StreamExt;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -13,7 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, oneshot, watch, Semaphore};
+use tokio::sync::{broadcast, mpsc, oneshot, watch, Semaphore};
 use tokio::time::{timeout, Duration};
 use tokio_util::codec::{FramedRead, LinesCodec, LinesCodecError};
 use uuid::Uuid;
@@ -24,10 +25,35 @@ use crate::opnet::{ActiveOperatorSession, OperatorBus};
 use crate::registry::{AgentRecord, AgentStatus, Registry};
 use crate::state::{AgentUi, ConsoleSessionUi, OperationEntry, SharedUi, TransferProgress};
 
+pub const MAX_SCREEN_STREAMS: usize = 4;
+pub const MAX_SCREEN_FRAME_BASE64_BYTES: usize = 2 * 1024 * 1024;
+const SCREEN_BUS_CAPACITY: usize = 256;
+
 pub struct InstallerShareHandle {
     pub url: String,
     pub shutdown: Arc<AtomicBool>,
     pub started: std::time::Instant,
+}
+
+#[derive(Debug, Clone)]
+pub struct ScreenStreamState {
+    pub fps: u32,
+    pub quality: u32,
+    pub scale: f32,
+    pub control: bool,
+    pub subscribers: HashSet<String>,
+}
+
+impl ScreenStreamState {
+    fn new(fps: u32, quality: u32, scale: f32, control: bool, viewer: &str) -> Self {
+        Self {
+            fps,
+            quality,
+            scale,
+            control,
+            subscribers: HashSet::from([viewer.to_string()]),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -60,6 +86,10 @@ pub struct NetworkState {
     pub deploy_state: crate::deploy::SharedDeploy,
     pub installer_share: Arc<std::sync::Mutex<Option<InstallerShareHandle>>>,
     pub custom_presets: Arc<std::sync::RwLock<Vec<CustomPresetSection>>>,
+    /// Upstream-стримы экрана: ключ — agent_id, поэтому на одном ПК никогда
+    /// не работает два захватчика. Зрители являются подписчиками этого стрима.
+    pub screen_streams: Arc<std::sync::Mutex<HashMap<String, ScreenStreamState>>>,
+    pub screen_bus: broadcast::Sender<OperatorEvent>,
     pending_shadow: Arc<DashMap<String, oneshot::Sender<std::result::Result<u32, String>>>>,
     registration_attempts: Arc<DashMap<String, (u32, std::time::Instant)>>,
     // Pending-ротации (agent_id -> хеш нового токена) хранятся в SQLite через
@@ -90,6 +120,7 @@ impl NetworkState {
         let install_key = Arc::new(std::sync::RwLock::new(config.security.install_key.clone()));
         let operator_enabled_initial = config.operator.enabled;
         let (operator_enabled_tx, _) = watch::channel(operator_enabled_initial);
+        let (screen_bus, _) = broadcast::channel(SCREEN_BUS_CAPACITY);
         let custom_presets = config.custom_presets.clone();
         Self {
             config,
@@ -116,6 +147,8 @@ impl NetworkState {
             deploy_state: Default::default(),
             installer_share: Arc::new(std::sync::Mutex::new(None)),
             custom_presets: Arc::new(std::sync::RwLock::new(custom_presets)),
+            screen_streams: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            screen_bus,
             pending_shadow: Arc::new(DashMap::new()),
             registration_attempts: Arc::new(DashMap::new()),
         }
@@ -380,6 +413,21 @@ impl NetworkState {
         self.agents.contains_key(agent_id)
     }
 
+    #[cfg(test)]
+    pub fn insert_test_agent_connection(&self, agent_id: &str) -> mpsc::Receiver<String> {
+        let (tx, rx) = mpsc::channel(16);
+        let (close_tx, _) = watch::channel(false);
+        self.agents.insert(
+            agent_id.to_string(),
+            AgentConnection {
+                connection_id: format!("test-{agent_id}"),
+                sender: tx,
+                close: close_tx,
+            },
+        );
+        rx
+    }
+
     /// Возвращает (connection_id, sender) ТЕКУЩЕГО подключения агента.
     /// Передачи файлов захватывают sender один раз в начале: тем самым они
     /// привязываются к конкретному epoch подключения, и после переподключения
@@ -402,6 +450,273 @@ impl NetworkState {
             .await
             .context("connection queue closed")?;
         Ok(())
+    }
+
+    pub fn screen_stream_target(&self, viewer: &str) -> Option<String> {
+        self.screen_streams.lock().ok().and_then(|streams| {
+            streams.iter().find_map(|(agent_id, stream)| {
+                stream
+                    .subscribers
+                    .contains(viewer)
+                    .then(|| agent_id.clone())
+            })
+        })
+    }
+
+    /// Подключает зрителя к upstream-стриму агента. Один upstream на агента:
+    /// повторный просмотр того же ПК не запускает второй захват на ученической машине.
+    pub async fn attach_screen_stream(
+        &self,
+        viewer: &str,
+        target_agent_id: &str,
+        fps: u32,
+        quality: u32,
+        scale: f32,
+        control: bool,
+    ) -> Result<()> {
+        if !self.is_online(target_agent_id) {
+            anyhow::bail!("agent {target_agent_id} is offline");
+        }
+        let (fps, quality, scale) = clamp_screen_params(fps, quality, scale);
+        let mut old_stream_to_stop = None;
+        let mut restart_control = false;
+        let mut is_new_upstream = false;
+        {
+            let mut streams = self
+                .screen_streams
+                .lock()
+                .map_err(|_| anyhow::anyhow!("screen stream registry poisoned"))?;
+
+            let mut old_target = None;
+            for (agent_id, stream) in streams.iter_mut() {
+                if agent_id != target_agent_id
+                    && stream.subscribers.remove(viewer)
+                    && stream.subscribers.is_empty()
+                {
+                    old_target = Some(agent_id.clone());
+                }
+            }
+            if let Some(agent_id) = old_target {
+                streams.remove(&agent_id);
+                old_stream_to_stop = Some(agent_id);
+            }
+
+            if !streams.contains_key(target_agent_id) && streams.len() >= MAX_SCREEN_STREAMS {
+                anyhow::bail!("screen stream limit reached");
+            }
+
+            match streams.get_mut(target_agent_id) {
+                Some(stream) => {
+                    restart_control = stream.control != control;
+                    stream.fps = fps;
+                    stream.quality = quality;
+                    stream.scale = scale;
+                    stream.control = control;
+                    stream.subscribers.insert(viewer.to_string());
+                }
+                None => {
+                    streams.insert(
+                        target_agent_id.to_string(),
+                        ScreenStreamState::new(fps, quality, scale, control, viewer),
+                    );
+                    is_new_upstream = true;
+                }
+            }
+        }
+
+        if let Some(old_agent) = old_stream_to_stop {
+            let _ = self.send_message(&old_agent, &Message::ScreenStop).await;
+            self.publish_screen_stream_stopped(&old_agent, "viewer switched stream");
+        }
+
+        let message = if is_new_upstream || restart_control {
+            Message::ScreenStart {
+                fps,
+                quality,
+                scale,
+                control,
+            }
+        } else {
+            Message::ScreenUpdate {
+                fps,
+                quality,
+                scale,
+            }
+        };
+        if let Err(error) = self.send_message(target_agent_id, &message).await {
+            if let Ok(mut streams) = self.screen_streams.lock() {
+                if let Some(stream) = streams.get_mut(target_agent_id) {
+                    stream.subscribers.remove(viewer);
+                    if stream.subscribers.is_empty() {
+                        streams.remove(target_agent_id);
+                    }
+                }
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    pub async fn update_screen_stream(
+        &self,
+        viewer: &str,
+        target_agent_id: &str,
+        fps: u32,
+        quality: u32,
+        scale: f32,
+    ) -> Result<()> {
+        let (fps, quality, scale) = clamp_screen_params(fps, quality, scale);
+        {
+            let mut streams = self
+                .screen_streams
+                .lock()
+                .map_err(|_| anyhow::anyhow!("screen stream registry poisoned"))?;
+            let stream = streams
+                .get_mut(target_agent_id)
+                .with_context(|| format!("no screen stream for {target_agent_id}"))?;
+            if !stream.subscribers.contains(viewer) {
+                anyhow::bail!("viewer is not subscribed to this screen stream");
+            }
+            stream.fps = fps;
+            stream.quality = quality;
+            stream.scale = scale;
+        }
+        self.send_message(
+            target_agent_id,
+            &Message::ScreenUpdate {
+                fps,
+                quality,
+                scale,
+            },
+        )
+        .await
+    }
+
+    pub async fn send_screen_input(
+        &self,
+        viewer: &str,
+        target_agent_id: &str,
+        input: RemoteInputEvent,
+    ) -> Result<()> {
+        {
+            let streams = self
+                .screen_streams
+                .lock()
+                .map_err(|_| anyhow::anyhow!("screen stream registry poisoned"))?;
+            let stream = streams
+                .get(target_agent_id)
+                .with_context(|| format!("no screen stream for {target_agent_id}"))?;
+            if !stream.subscribers.contains(viewer) {
+                anyhow::bail!("viewer is not subscribed to this screen stream");
+            }
+            if !stream.control {
+                anyhow::bail!("screen stream is view-only");
+            }
+        }
+        self.send_message(target_agent_id, &Message::ScreenInput { input })
+            .await
+    }
+
+    pub async fn detach_screen_stream(&self, viewer: &str) -> Result<()> {
+        let target = self.screen_stream_target(viewer);
+        let Some(target_agent_id) = target else {
+            return Ok(());
+        };
+        self.detach_screen_stream_from(viewer, &target_agent_id)
+            .await
+    }
+
+    pub async fn detach_screen_stream_from(
+        &self,
+        viewer: &str,
+        target_agent_id: &str,
+    ) -> Result<()> {
+        let should_stop = {
+            let mut streams = self
+                .screen_streams
+                .lock()
+                .map_err(|_| anyhow::anyhow!("screen stream registry poisoned"))?;
+            let Some(stream) = streams.get_mut(target_agent_id) else {
+                return Ok(());
+            };
+            stream.subscribers.remove(viewer);
+            if stream.subscribers.is_empty() {
+                streams.remove(target_agent_id).is_some()
+            } else {
+                false
+            }
+        };
+        if should_stop {
+            let _ = self
+                .send_message(target_agent_id, &Message::ScreenStop)
+                .await;
+            self.publish_screen_stream_stopped(target_agent_id, "last viewer detached");
+        }
+        Ok(())
+    }
+
+    pub fn stop_screen_stream(&self, target_agent_id: &str, reason: &str) -> bool {
+        let removed = self
+            .screen_streams
+            .lock()
+            .ok()
+            .map(|mut streams| streams.remove(target_agent_id).is_some())
+            .unwrap_or(false);
+        if removed {
+            self.publish_screen_stream_stopped(target_agent_id, reason);
+        }
+        removed
+    }
+
+    pub fn publish_screen_stream_stopped(&self, target_agent_id: &str, reason: &str) {
+        let seq = self.operator_bus.next_seq();
+        self.operator_bus
+            .publish(OperatorEvent::ScreenStreamStopped {
+                seq,
+                agent_id: target_agent_id.to_string(),
+                reason: reason.to_string(),
+            });
+    }
+
+    pub fn route_screen_frame(
+        &self,
+        source_agent_id: &str,
+        frame_seq: u64,
+        width: u32,
+        height: u32,
+        jpeg_base64: String,
+        captured_ms: u64,
+    ) {
+        if jpeg_base64.len() > MAX_SCREEN_FRAME_BASE64_BYTES {
+            tracing::warn!(
+                %source_agent_id,
+                frame_seq,
+                bytes = jpeg_base64.len(),
+                "oversized screen frame dropped"
+            );
+            return;
+        }
+        let active = self
+            .screen_streams
+            .lock()
+            .ok()
+            .map(|streams| streams.contains_key(source_agent_id))
+            .unwrap_or(false);
+        if !active {
+            return;
+        }
+        let seq = self.operator_bus.next_seq();
+        let _ = self.screen_bus.send(OperatorEvent::ScreenFrame {
+            seq,
+            frame: ScreenFrame {
+                source_agent_id: source_agent_id.to_string(),
+                frame_seq,
+                width,
+                height,
+                jpeg_base64,
+                captured_ms,
+            },
+        });
     }
 
     pub async fn prepare_shadow_with_origin(
@@ -1296,6 +1611,7 @@ fn cleanup_connection(state: &NetworkState, agent_id: &str, connection_id: &str)
             );
             state.emit_console_session_upsert(&session);
         }
+        state.stop_screen_stream(agent_id, "agent disconnected");
         tracing::info!(%agent_id, "agent disconnected");
     } else {
         tracing::debug!(%agent_id, "stale duplicate connection closed");
@@ -1606,6 +1922,22 @@ async fn handle_agent_message(state: &NetworkState, agent_id: &str, message: Mes
                     origin: DEFAULT_OPERATION_ORIGIN.into(),
                 });
             }
+        }
+        Message::ScreenFrame {
+            frame_seq,
+            width,
+            height,
+            jpeg_base64,
+            captured_ms,
+        } => {
+            state.route_screen_frame(agent_id, frame_seq, width, height, jpeg_base64, captured_ms);
+        }
+        Message::ScreenStopped { reason } => {
+            state.stop_screen_stream(agent_id, &format!("agent stopped stream: {reason}"));
+        }
+        Message::ScreenError { message } => {
+            tracing::warn!(%agent_id, %message, "screen stream error from agent");
+            state.stop_screen_stream(agent_id, &format!("agent error: {message}"));
         }
         Message::Error { message } => {
             tracing::warn!(%agent_id, %message, "agent error");

@@ -1,7 +1,7 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::{AgentId, RunBatAction, SessionId, TaskStatus, TransferId};
+use crate::{AgentId, RemoteInputEvent, RunBatAction, SessionId, TaskStatus, TransferId};
 
 pub const OPERATOR_PROTOCOL_VERSION: u8 = 1;
 pub const DEFAULT_OPERATOR_PORT: u16 = 9002;
@@ -215,6 +215,17 @@ pub struct PresetInfo {
     pub custom: bool,
 }
 
+/// Кадр нативного screen stream в base64. Сервер пересылает JPEG без декодирования.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScreenFrame {
+    pub source_agent_id: AgentId,
+    pub frame_seq: u64,
+    pub width: u32,
+    pub height: u32,
+    pub jpeg_base64: String,
+    pub captured_ms: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiscoveredHostInfo {
     pub ip: String,
@@ -381,6 +392,15 @@ pub enum OperatorEvent {
         #[serde(default)]
         hall_layout: Option<HallLayout>,
     },
+    ScreenFrame {
+        seq: u64,
+        frame: ScreenFrame,
+    },
+    ScreenStreamStopped {
+        seq: u64,
+        agent_id: AgentId,
+        reason: String,
+    },
 }
 
 impl OperatorEvent {
@@ -399,7 +419,9 @@ impl OperatorEvent {
             | Self::ScanUpdated { seq, .. }
             | Self::DeployUpdated { seq, .. }
             | Self::OperatorsChanged { seq, .. }
-            | Self::ServerConfigChanged { seq, .. } => *seq,
+            | Self::ServerConfigChanged { seq, .. }
+            | Self::ScreenFrame { seq, .. }
+            | Self::ScreenStreamStopped { seq, .. } => *seq,
         }
     }
 }
@@ -521,6 +543,29 @@ pub enum OperatorCommand {
         request_id: String,
         agent_id: AgentId,
         control: bool,
+    },
+    ScreenStart {
+        request_id: String,
+        target_agent_id: AgentId,
+        fps: u32,
+        quality: u32,
+        scale: f32,
+        control: bool,
+    },
+    ScreenUpdate {
+        request_id: String,
+        target_agent_id: AgentId,
+        fps: u32,
+        quality: u32,
+        scale: f32,
+    },
+    ScreenStop {
+        request_id: String,
+        target_agent_id: AgentId,
+    },
+    ScreenInput {
+        target_agent_id: AgentId,
+        input: RemoteInputEvent,
     },
     ScanNetwork {
         request_id: String,
@@ -851,6 +896,64 @@ mod tests {
         assert!(old.parameters.is_empty());
         assert!(old.counter_preset_id.is_none());
         assert!(!old.custom);
+    }
+
+    #[test]
+    fn screen_commands_and_events_roundtrip() {
+        let command = OperatorMessage::Command {
+            command: OperatorCommand::ScreenStart {
+                request_id: "screen-1".into(),
+                target_agent_id: "pc-1".into(),
+                fps: 20,
+                quality: 60,
+                scale: 0.75,
+                control: true,
+            },
+        };
+        assert!(matches!(
+            OperatorMessage::decode(&command.encode().unwrap()).unwrap(),
+            OperatorMessage::Command {
+                command: OperatorCommand::ScreenStart { control: true, .. }
+            }
+        ));
+
+        let input = OperatorMessage::Command {
+            command: OperatorCommand::ScreenInput {
+                target_agent_id: "pc-1".into(),
+                input: crate::RemoteInputEvent::Key {
+                    scan_code: 30,
+                    vk_code: 65,
+                    pressed: true,
+                },
+            },
+        };
+        assert!(matches!(
+            OperatorMessage::decode(&input.encode().unwrap()).unwrap(),
+            OperatorMessage::Command {
+                command: OperatorCommand::ScreenInput { .. }
+            }
+        ));
+
+        let event = OperatorEvent::ScreenFrame {
+            seq: 9,
+            frame: ScreenFrame {
+                source_agent_id: "pc-1".into(),
+                frame_seq: 4,
+                width: 1280,
+                height: 720,
+                jpeg_base64: "anBlZw".into(),
+                captured_ms: 10,
+            },
+        };
+        let decoded: OperatorEvent =
+            serde_json::from_str(&serde_json::to_string(&event).unwrap()).unwrap();
+        assert!(matches!(
+            decoded,
+            OperatorEvent::ScreenFrame {
+                frame: ScreenFrame { frame_seq: 4, .. },
+                ..
+            }
+        ));
     }
 
     #[test]

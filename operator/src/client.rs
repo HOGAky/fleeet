@@ -3,7 +3,7 @@ use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use chrono::{DateTime, Utc};
 use fleetcontrol_shared::{
     tls_client, AgentState, ConsoleSessionState, OperationEntry, OperatorCommand, OperatorEvent,
-    OperatorMessage, ServerInfo, TransferProgressState, DEFAULT_MAX_MESSAGE_BYTES,
+    OperatorMessage, ScreenFrame, ServerInfo, TransferProgressState, DEFAULT_MAX_MESSAGE_BYTES,
     OPERATOR_PROTOCOL_VERSION,
 };
 use futures_util::StreamExt;
@@ -104,6 +104,7 @@ pub struct RemoteServerState {
     pub console_sessions: HashMap<String, ConsoleSessionState>,
     pub console_outputs: HashMap<String, String>,
     pub subscribed_consoles: HashSet<String>,
+    pub screen_frames: HashMap<String, ScreenFrame>,
     pub journal_page: Option<(Vec<OperationEntry>, bool, usize)>,
     pub last_status_message: Option<String>,
     pub created_operator_token: Option<(String, String)>,
@@ -128,6 +129,7 @@ impl Default for RemoteServerState {
             console_sessions: HashMap::new(),
             console_outputs: HashMap::new(),
             subscribed_consoles: HashSet::new(),
+            screen_frames: HashMap::new(),
             journal_page: None,
             last_status_message: None,
             created_operator_token: None,
@@ -288,6 +290,16 @@ impl RemoteServerState {
                         info.hall_layout = hall_layout;
                     }
                 }
+            }
+            OperatorEvent::ScreenFrame { frame, .. } => {
+                self.screen_frames
+                    .insert(frame.source_agent_id.clone(), frame);
+            }
+            OperatorEvent::ScreenStreamStopped {
+                agent_id, reason, ..
+            } => {
+                self.screen_frames.remove(&agent_id);
+                self.last_status_message = Some(format!("Screen stream {agent_id}: {reason}"));
             }
         }
     }

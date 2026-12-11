@@ -35,6 +35,9 @@ pub const OPERATOR_OUTBOUND_CAPACITY: usize = 1024;
 pub const OPERATOR_BUS_CAPACITY: usize = 4096;
 pub const MAX_CONSOLE_SNAPSHOT_BYTES: usize = 256 * 1024;
 pub const MAX_CONSOLE_BYTES_PER_SEC: usize = 256 * 1024;
+/// Часть outbound-канала резервируется под контрольные сообщения: даже поток
+/// кадров не может занять все слоты и вытеснить auth/ack/ping.
+pub const OPERATOR_CONTROL_RESERVED_SLOTS: usize = 32;
 const MAX_OP_UNAUTHENTICATED: usize = 8;
 const MAX_OP_PER_IP: usize = 2;
 const MAX_CONCURRENT_UPLOADS: usize = 4;
@@ -445,6 +448,23 @@ pub fn try_enqueue_operator_msg(
     })
 }
 
+/// Lossy-path только для screen frames. Возвращает Ok(false), если кадр был
+/// молча дропнут из-за заполнения lossy-части очереди; закрытие канала остаётся ошибкой.
+pub fn try_enqueue_operator_frame(
+    tx: &mpsc::Sender<String>,
+    message: &OperatorMessage,
+) -> std::result::Result<bool, &'static str> {
+    if tx.capacity() <= OPERATOR_CONTROL_RESERVED_SLOTS {
+        return Ok(false);
+    }
+    let encoded = message.encode().map_err(|_| "encode_error")?;
+    match tx.try_send(encoded) {
+        Ok(()) => Ok(true),
+        Err(mpsc::error::TrySendError::Full(_)) => Ok(false),
+        Err(mpsc::error::TrySendError::Closed(_)) => Err("channel_closed"),
+    }
+}
+
 async fn handle_operator_connection<S>(
     state: NetworkState,
     stream: S,
@@ -599,6 +619,7 @@ where
 
     // Подписываемся на шину ДО снятия снапшота, чтобы не потерять события между ними.
     let mut bus_rx = state.operator_bus.subscribe();
+    let mut screen_rx = state.screen_bus.subscribe();
     let (snapshot, mut min_seq) = build_operator_snapshot(&state, &record.operator_id);
     if let Err(reason) = try_enqueue_operator_msg(&tx, &snapshot) {
         cleanup_operator_session(&state, &session_id, HashMap::new()).await;
@@ -615,6 +636,8 @@ where
     );
 
     let origin = format!("operator:{}", record.label);
+    let screen_viewer_key = format!("operator:{session_id}");
+    let mut active_screen_agent: Option<String> = None;
     // session_id -> watermark seq шины на момент подписки: события с seq <= watermark
     // уже учтены в снапшоте вывода и не должны пересылаться повторно.
     let mut subscribed_consoles: HashMap<String, u64> = HashMap::new();
@@ -639,6 +662,35 @@ where
                 tracing::warn!(%peer, "operator heartbeat timeout (60s)");
                 close_reason = Some("heartbeat_timeout".into());
                 break;
+            }
+            screen_item = screen_rx.recv() => {
+                match screen_item {
+                    Ok(OperatorEvent::ScreenFrame { seq, frame }) => {
+                        if active_screen_agent.as_deref() != Some(frame.source_agent_id.as_str()) {
+                            continue;
+                        }
+                        let message = OperatorMessage::OperatorEvent {
+                            event: OperatorEvent::ScreenFrame { seq, frame },
+                        };
+                        match try_enqueue_operator_frame(&tx, &message) {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                // Кадры — единственный lossy-класс протокола: переполненный
+                                // зритель теряет кадр, но не разрывается и не блокирует control path.
+                            }
+                            Err(reason) => {
+                                close_reason = Some(reason.to_string());
+                                break;
+                            }
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        tracing::debug!(%peer, skipped, "screen frame bus lagged; dropping stale frames");
+                        continue;
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
             }
             bus_item = bus_rx.recv() => {
                 match bus_item {
@@ -667,6 +719,11 @@ where
                                 for op in operators.iter_mut() {
                                     op.is_current = op.operator_id == record.operator_id;
                                 }
+                            }
+                            OperatorEvent::ScreenStreamStopped { agent_id, .. }
+                                if active_screen_agent.as_deref() == Some(agent_id.as_str()) =>
+                            {
+                                active_screen_agent = None;
                             }
                             _ => {}
                         }
@@ -774,6 +831,84 @@ where
                     }
                     OperatorMessage::Command { command } => {
                         match command {
+                            OperatorCommand::ScreenStart {
+                                request_id,
+                                target_agent_id,
+                                fps,
+                                quality,
+                                scale,
+                                control,
+                            } => {
+                                let result = state
+                                    .attach_screen_stream(
+                                        &screen_viewer_key,
+                                        &target_agent_id,
+                                        fps,
+                                        quality,
+                                        scale,
+                                        control,
+                                    )
+                                    .await;
+                                if result.is_ok() {
+                                    active_screen_agent = Some(target_agent_id);
+                                }
+                                let ack = ack_from_result(request_id, result, None);
+                                if let Err(reason) = try_enqueue_operator_msg(&tx, &ack) {
+                                    close_reason = Some(reason.to_string());
+                                    break;
+                                }
+                            }
+                            OperatorCommand::ScreenUpdate {
+                                request_id,
+                                target_agent_id,
+                                fps,
+                                quality,
+                                scale,
+                            } => {
+                                let result = state
+                                    .update_screen_stream(
+                                        &screen_viewer_key,
+                                        &target_agent_id,
+                                        fps,
+                                        quality,
+                                        scale,
+                                    )
+                                    .await;
+                                let ack = ack_from_result(request_id, result, None);
+                                if let Err(reason) = try_enqueue_operator_msg(&tx, &ack) {
+                                    close_reason = Some(reason.to_string());
+                                    break;
+                                }
+                            }
+                            OperatorCommand::ScreenStop {
+                                request_id,
+                                target_agent_id,
+                            } => {
+                                let result = state
+                                    .detach_screen_stream_from(&screen_viewer_key, &target_agent_id)
+                                    .await;
+                                if result.is_ok()
+                                    && active_screen_agent.as_deref() == Some(target_agent_id.as_str())
+                                {
+                                    active_screen_agent = None;
+                                }
+                                let ack = ack_from_result(request_id, result, None);
+                                if let Err(reason) = try_enqueue_operator_msg(&tx, &ack) {
+                                    close_reason = Some(reason.to_string());
+                                    break;
+                                }
+                            }
+                            OperatorCommand::ScreenInput {
+                                target_agent_id,
+                                input,
+                            } => {
+                                if let Err(error) = state
+                                    .send_screen_input(&screen_viewer_key, &target_agent_id, input)
+                                    .await
+                                {
+                                    tracing::debug!(%target_agent_id, %error, "screen input rejected");
+                                }
+                            }
                             OperatorCommand::ConsoleSubscribe { session_id: sid } => {
                                 // Watermark и снапшот захватываются под одним read-lock:
                                 // события, emit'нутые до watermark, гарантированно учтены
@@ -885,6 +1020,8 @@ async fn cleanup_operator_session(
     session_id: &str,
     active_uploads: HashMap<String, ActiveUpload>,
 ) {
+    let screen_viewer_key = format!("operator:{session_id}");
+    let _ = state.detach_screen_stream(&screen_viewer_key).await;
     for (_, upload) in active_uploads {
         drop(upload.file);
         let _ = tokio::fs::remove_file(&upload.temp_path).await;
@@ -1906,6 +2043,19 @@ async fn dispatch_command(
                 Some("server_shutting_down".into()),
             )
         }
+        OperatorCommand::ScreenStart { request_id, .. }
+        | OperatorCommand::ScreenUpdate { request_id, .. }
+        | OperatorCommand::ScreenStop { request_id, .. } => (
+            vec![ack_from_result(
+                request_id,
+                Err(anyhow::anyhow!(
+                    "screen commands require an operator session viewer"
+                )),
+                None,
+            )],
+            None,
+        ),
+        OperatorCommand::ScreenInput { .. } => (Vec::new(), None),
         OperatorCommand::ConsoleSubscribe { .. }
         | OperatorCommand::ConsoleUnsubscribe { .. }
         | OperatorCommand::RequestSnapshot {} => (Vec::new(), None),
@@ -2031,6 +2181,160 @@ mod tests {
         assert!(try_enqueue_operator_msg(&tx, &ping).is_ok());
         assert!(try_enqueue_operator_msg(&tx, &ping).is_ok());
         assert_eq!(try_enqueue_operator_msg(&tx, &ping), Err("slow_consumer"));
+    }
+
+    #[test]
+    fn screen_frames_drop_but_control_still_fits_reserved_capacity() {
+        let (tx, _rx) = mpsc::channel::<String>(OPERATOR_CONTROL_RESERVED_SLOTS + 2);
+        let frame = OperatorMessage::OperatorEvent {
+            event: OperatorEvent::ScreenFrame {
+                seq: 1,
+                frame: fleetcontrol_shared::ScreenFrame {
+                    source_agent_id: "pc-1".into(),
+                    frame_seq: 1,
+                    width: 1280,
+                    height: 720,
+                    jpeg_base64: "anBlZw".into(),
+                    captured_ms: 1,
+                },
+            },
+        };
+        assert_eq!(try_enqueue_operator_frame(&tx, &frame), Ok(true));
+        assert_eq!(try_enqueue_operator_frame(&tx, &frame), Ok(true));
+        assert_eq!(try_enqueue_operator_frame(&tx, &frame), Ok(false));
+
+        let control = OperatorMessage::Pong { ts_ms: 10 };
+        assert!(try_enqueue_operator_msg(&tx, &control).is_ok());
+    }
+
+    #[tokio::test]
+    async fn screen_upstream_is_shared_and_last_detach_stops_agent() {
+        let (state, dir) = test_network_state(0);
+        let mut agent_rx = state.insert_test_agent_connection("pc-1");
+        state
+            .attach_screen_stream("viewer-1", "pc-1", 100, 1, 2.0, false)
+            .await
+            .unwrap();
+        let start = fleetcontrol_shared::Message::decode(agent_rx.recv().await.unwrap().trim_end())
+            .unwrap();
+        assert!(matches!(
+            start,
+            fleetcontrol_shared::Message::ScreenStart {
+                fps: 30,
+                quality: 10,
+                scale: 1.0,
+                control: false
+            }
+        ));
+
+        state
+            .attach_screen_stream("viewer-2", "pc-1", 20, 60, 0.5, false)
+            .await
+            .unwrap();
+        let update =
+            fleetcontrol_shared::Message::decode(agent_rx.recv().await.unwrap().trim_end())
+                .unwrap();
+        assert!(matches!(
+            update,
+            fleetcontrol_shared::Message::ScreenUpdate { fps: 20, .. }
+        ));
+        {
+            let streams = state.screen_streams.lock().unwrap();
+            assert_eq!(streams.len(), 1);
+            assert_eq!(streams["pc-1"].subscribers.len(), 2);
+        }
+
+        state.detach_screen_stream("viewer-1").await.unwrap();
+        assert!(agent_rx.try_recv().is_err());
+        state.detach_screen_stream("viewer-2").await.unwrap();
+        let stop = fleetcontrol_shared::Message::decode(agent_rx.recv().await.unwrap().trim_end())
+            .unwrap();
+        assert!(matches!(stop, fleetcontrol_shared::Message::ScreenStop));
+        assert!(state.screen_streams.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn screen_stream_limit_is_four_upstream_agents() {
+        let (state, dir) = test_network_state(0);
+        let mut receivers = Vec::new();
+        for idx in 0..4 {
+            let agent_id = format!("pc-{idx}");
+            receivers.push(state.insert_test_agent_connection(&agent_id));
+            state
+                .attach_screen_stream(&format!("viewer-{idx}"), &agent_id, 10, 60, 0.5, false)
+                .await
+                .unwrap();
+        }
+        receivers.push(state.insert_test_agent_connection("pc-5"));
+        let error = state
+            .attach_screen_stream("viewer-5", "pc-5", 10, 60, 0.5, false)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("limit"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn screen_frames_route_without_reencoding_and_oversize_drops() {
+        let (state, dir) = test_network_state(0);
+        let mut agent_rx = state.insert_test_agent_connection("pc-1");
+        state
+            .attach_screen_stream("viewer-1", "pc-1", 10, 60, 0.5, false)
+            .await
+            .unwrap();
+        let _ = agent_rx.recv().await;
+        let mut frames = state.screen_bus.subscribe();
+        state.route_screen_frame("pc-1", 7, 1280, 720, "original-base64".into(), 99);
+        let event = frames.recv().await.unwrap();
+        match event {
+            OperatorEvent::ScreenFrame { frame, .. } => {
+                assert_eq!(frame.source_agent_id, "pc-1");
+                assert_eq!(frame.frame_seq, 7);
+                assert_eq!(frame.jpeg_base64, "original-base64");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        state.route_screen_frame(
+            "pc-1",
+            8,
+            1280,
+            720,
+            "x".repeat(crate::net::MAX_SCREEN_FRAME_BASE64_BYTES + 1),
+            100,
+        );
+        assert!(frames.try_recv().is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn large_base64_screen_frame_passes_real_lines_codec_limit() {
+        let raw = vec![0x5Au8; 5 * 1024 * 1024];
+        let jpeg_base64 = BASE64.encode(raw);
+        let frame = fleetcontrol_shared::Message::ScreenFrame {
+            frame_seq: 1,
+            width: 1920,
+            height: 1080,
+            jpeg_base64,
+            captured_ms: 1,
+        };
+        let encoded = frame.encode().unwrap();
+        assert!(encoded.len() < fleetcontrol_shared::DEFAULT_MAX_MESSAGE_BYTES);
+
+        let (mut writer, reader) = tokio::io::duplex(encoded.len() + 16);
+        let write_task = tokio::spawn(async move {
+            writer.write_all(encoded.as_bytes()).await.unwrap();
+            writer.shutdown().await.unwrap();
+        });
+        let codec = LinesCodec::new_with_max_length(fleetcontrol_shared::DEFAULT_MAX_MESSAGE_BYTES);
+        let mut lines = FramedRead::new(reader, codec);
+        let line = lines.next().await.unwrap().unwrap();
+        assert!(matches!(
+            fleetcontrol_shared::Message::decode(&line).unwrap(),
+            fleetcontrol_shared::Message::ScreenFrame { frame_seq: 1, .. }
+        ));
+        write_task.await.unwrap();
     }
 
     #[tokio::test]
@@ -2220,6 +2524,138 @@ mod tests {
             OperatorMessage::OperatorAuthResult { ok: true, .. }
         ));
         (lines, w)
+    }
+
+    #[tokio::test]
+    async fn operator_screen_commands_reach_single_upstream() {
+        use fleetcontrol_shared::{Message, RemoteInputEvent};
+
+        let port = free_port();
+        let (state, dir) = test_network_state(port);
+        let (_op_rec, token) = state.registry.create_operator("ScreenOp").unwrap();
+        let mut agent_rx = state.insert_test_agent_connection("pc-screen");
+
+        let server_state = state.clone();
+        let server_task = tokio::spawn(async move {
+            run_operator_server(server_state).await;
+        });
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let (mut lines, mut w) = op_hello(port, &token, "screen-viewer").await;
+        wait_op(
+            &mut lines,
+            |m| matches!(m, OperatorMessage::OperatorSnapshot { .. }),
+            "snapshot",
+        )
+        .await;
+
+        send_op(
+            &mut w,
+            &OperatorMessage::Command {
+                command: OperatorCommand::ScreenStart {
+                    request_id: "r-screen-start".into(),
+                    target_agent_id: "pc-screen".into(),
+                    fps: 100,
+                    quality: 1,
+                    scale: 2.0,
+                    control: true,
+                },
+            },
+        )
+        .await;
+        wait_op(&mut lines, is_ack("r-screen-start"), "screen start ack").await;
+        let start = Message::decode(agent_rx.recv().await.unwrap().trim_end()).unwrap();
+        assert!(matches!(
+            start,
+            Message::ScreenStart {
+                fps: 30,
+                quality: 10,
+                scale: 1.0,
+                control: true
+            }
+        ));
+
+        send_op(
+            &mut w,
+            &OperatorMessage::Command {
+                command: OperatorCommand::ScreenInput {
+                    target_agent_id: "pc-screen".into(),
+                    input: RemoteInputEvent::Key {
+                        scan_code: 30,
+                        vk_code: 65,
+                        pressed: true,
+                    },
+                },
+            },
+        )
+        .await;
+        assert!(matches!(
+            Message::decode(agent_rx.recv().await.unwrap().trim_end()).unwrap(),
+            Message::ScreenInput { .. }
+        ));
+
+        send_op(
+            &mut w,
+            &OperatorMessage::Command {
+                command: OperatorCommand::ScreenUpdate {
+                    request_id: "r-screen-update".into(),
+                    target_agent_id: "pc-screen".into(),
+                    fps: 12,
+                    quality: 70,
+                    scale: 0.75,
+                },
+            },
+        )
+        .await;
+        wait_op(&mut lines, is_ack("r-screen-update"), "screen update ack").await;
+        assert!(matches!(
+            Message::decode(agent_rx.recv().await.unwrap().trim_end()).unwrap(),
+            Message::ScreenUpdate {
+                fps: 12,
+                quality: 70,
+                ..
+            }
+        ));
+
+        state.route_screen_frame("pc-screen", 3, 640, 480, "anBlZw".into(), 77);
+        let event = wait_op(
+            &mut lines,
+            |m| {
+                matches!(
+                    m,
+                    OperatorMessage::OperatorEvent {
+                        event: OperatorEvent::ScreenFrame { .. }
+                    }
+                )
+            },
+            "screen frame event",
+        )
+        .await;
+        assert!(matches!(
+            event,
+            OperatorMessage::OperatorEvent {
+                event: OperatorEvent::ScreenFrame { frame, .. }
+            } if frame.source_agent_id == "pc-screen" && frame.frame_seq == 3
+        ));
+
+        send_op(
+            &mut w,
+            &OperatorMessage::Command {
+                command: OperatorCommand::ScreenStop {
+                    request_id: "r-screen-stop".into(),
+                    target_agent_id: "pc-screen".into(),
+                },
+            },
+        )
+        .await;
+        wait_op(&mut lines, is_ack("r-screen-stop"), "screen stop ack").await;
+        assert!(matches!(
+            Message::decode(agent_rx.recv().await.unwrap().trim_end()).unwrap(),
+            Message::ScreenStop
+        ));
+
+        server_task.abort();
+        drop(state);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // Сквозной сценарий ТЗ: auth → snapshot → ping/pong → upload chunks → SendFile →
