@@ -1,9 +1,7 @@
 use anyhow::{Context, Result};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use chrono::Utc;
-use fleetcontrol_shared::{
-    clamp_screen_params, AfterAction, Message, TaskStatus, PROTOCOL_VERSION,
-};
+use fleetcontrol_shared::{AfterAction, Message, TaskStatus, PROTOCOL_VERSION};
 use futures_util::StreamExt;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -21,6 +19,7 @@ use tokio_util::codec::{FramedRead, LinesCodec, LinesCodecError};
 use crate::config::AgentConfig;
 use crate::console::ConsoleManager;
 use crate::exec::run_bat;
+use crate::screen::ScreenManager;
 use crate::security::validate_destination;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -255,7 +254,7 @@ async fn connect_once(
         }
     }
     let (reader, mut writer) = tokio::io::split(tls_stream);
-    let (outbound, mut outgoing) = mpsc::channel::<String>(8);
+    let (outbound, mut outgoing) = mpsc::channel::<String>(AGENT_OUTBOUND_CAPACITY);
     let writer_task = tokio::spawn(async move {
         while let Some(message) = outgoing.recv().await {
             if writer.write_all(message.as_bytes()).await.is_err() {
@@ -352,6 +351,7 @@ async fn connect_once(
         other => anyhow::bail!("unexpected registration response: {:?}", other),
     }
 
+    let screen = ScreenManager::spawn(outbound.clone());
     let transfers = Arc::new(Mutex::new(HashMap::<String, TransferState>::new()));
     // Negative cache недавно отменённых transfer id: если FileCancel пришёл
     // ЧУТЬ раньше FileBegin (гонка на сервере), без кэша begin создал бы .part-файл,
@@ -369,6 +369,7 @@ async fn connect_once(
         tokio::select! {
             _ = shutdown.changed() => {
                 if *shutdown.borrow() {
+                    screen.stop("agent shutdown", false).await;
                     cleanup_transfers(&transfers).await;
                     writer_task.abort();
                     return Ok(ConnectOutcome::Shutdown);
@@ -386,6 +387,7 @@ async fn connect_once(
                 // поэтому длительное отсутствие любых входящих сообщений означает обрыв.
                 if last_inbound.elapsed() > dead_after {
                     tracing::warn!("no inbound traffic for {:?}; treating connection as dead", last_inbound.elapsed());
+                    screen.stop("server connection lost", false).await;
                     cleanup_transfers(&transfers).await;
                     writer_task.abort();
                     return Ok(ConnectOutcome::Disconnected);
@@ -396,7 +398,7 @@ async fn connect_once(
                     Some(Ok(line)) => {
                         last_inbound = std::time::Instant::now();
                         match Message::decode(&line) {
-                            Ok(message) => handle_message(config.clone(), credentials.clone(), console.clone(), transfers.clone(), cancelled_ids.clone(), outbound.clone(), message).await,
+                            Ok(message) => handle_message(config.clone(), credentials.clone(), console.clone(), transfers.clone(), cancelled_ids.clone(), screen.clone(), outbound.clone(), message).await,
                             Err(error) => tracing::warn!(%error, "invalid server message"),
                         }
                     }
@@ -405,11 +407,13 @@ async fn connect_once(
                     }
                     Some(Err(LinesCodecError::Io(error))) => {
                         tracing::debug!(%error, "socket read failed");
+                        screen.stop("server connection lost", false).await;
                         cleanup_transfers(&transfers).await;
                         writer_task.abort();
                         return Ok(ConnectOutcome::Disconnected);
                     }
                     None => {
+                        screen.stop("server connection closed", false).await;
                         cleanup_transfers(&transfers).await;
                         writer_task.abort();
                         return Ok(ConnectOutcome::Disconnected);
@@ -420,12 +424,14 @@ async fn connect_once(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_message(
     config: Arc<AgentConfig>,
     credentials: Arc<Credentials>,
     console: ConsoleManager,
     transfers: Arc<Mutex<HashMap<String, TransferState>>>,
     cancelled_ids: Arc<Mutex<std::collections::VecDeque<String>>>,
+    screen: ScreenManager,
     outbound: mpsc::Sender<String>,
     message: Message,
 ) {
@@ -508,65 +514,20 @@ async fn handle_message(
             scale,
             control,
         } => {
-            let (fps, quality, scale) = clamp_screen_params(fps, quality, scale);
-            tracing::warn!(
-                fps,
-                quality,
-                scale,
-                control,
-                "screen stream requested before worker implementation"
-            );
-            let outbound = outbound.clone();
-            tokio::spawn(async move {
-                let _ = send_message(
-                    &outbound,
-                    &Message::ScreenError {
-                        message: "screen streaming is not implemented in this agent build".into(),
-                    },
-                )
-                .await;
-            });
+            screen.start(fps, quality, scale, control).await;
         }
         Message::ScreenUpdate {
             fps,
             quality,
             scale,
         } => {
-            let _ = clamp_screen_params(fps, quality, scale);
-            let outbound = outbound.clone();
-            tokio::spawn(async move {
-                let _ = send_message(
-                    &outbound,
-                    &Message::ScreenError {
-                        message: "screen streaming is not implemented in this agent build".into(),
-                    },
-                )
-                .await;
-            });
+            screen.update(fps, quality, scale).await;
         }
-        Message::ScreenInput { .. } => {
-            let outbound = outbound.clone();
-            tokio::spawn(async move {
-                let _ = send_message(
-                    &outbound,
-                    &Message::ScreenError {
-                        message: "screen input is not implemented in this agent build".into(),
-                    },
-                )
-                .await;
-            });
+        Message::ScreenInput { input } => {
+            screen.input(input).await;
         }
         Message::ScreenStop => {
-            let outbound = outbound.clone();
-            tokio::spawn(async move {
-                let _ = send_message(
-                    &outbound,
-                    &Message::ScreenStopped {
-                        reason: "screen streaming is not implemented in this agent build".into(),
-                    },
-                )
-                .await;
-            });
+            screen.stop("stopped by server", true).await;
         }
         Message::FileBegin {
             transfer_id,
@@ -1155,12 +1116,15 @@ async fn send_message(outbound: &mpsc::Sender<String>, message: &Message) -> Res
     Ok(())
 }
 
-/// Lossy-очередь только для screen frames. Два слота маленького agent outbound
-/// канала всегда остаются под heartbeat, результаты задач и консоль.
-#[allow(dead_code)]
-fn try_send_lossy_message(outbound: &mpsc::Sender<String>, message: &Message) -> bool {
-    const CONTROL_RESERVED_SLOTS: usize = 2;
-    if outbound.capacity() <= CONTROL_RESERVED_SLOTS {
+const AGENT_OUTBOUND_CAPACITY: usize = 8;
+const AGENT_FRAME_QUEUE_BUDGET: usize = 4;
+
+/// Lossy-очередь только для screen frames. Кадр имеет смысл лишь свежим: как
+/// только в маленьком outbound-канале лежит бюджет сообщений, следующие кадры
+/// дропаются, а не превращаются в накопленную задержку. Оставшиеся слоты
+/// одновременно являются резервом под heartbeat, результаты задач и консоль.
+pub(crate) fn try_send_lossy_message(outbound: &mpsc::Sender<String>, message: &Message) -> bool {
+    if outbound.capacity() <= AGENT_OUTBOUND_CAPACITY - AGENT_FRAME_QUEUE_BUDGET {
         return false;
     }
     let Ok(encoded) = message.encode() else {
@@ -1333,7 +1297,7 @@ mod tests {
 
     #[test]
     fn lossy_sender_drops_frame_but_preserves_control_capacity() {
-        let (tx, _rx) = mpsc::channel(4);
+        let (tx, _rx) = mpsc::channel(AGENT_OUTBOUND_CAPACITY);
         let frame = Message::ScreenFrame {
             frame_seq: 1,
             width: 1280,
@@ -1341,8 +1305,9 @@ mod tests {
             jpeg_base64: "anBlZw".into(),
             captured_ms: 1,
         };
-        assert!(try_send_lossy_message(&tx, &frame));
-        assert!(try_send_lossy_message(&tx, &frame));
+        for _ in 0..AGENT_FRAME_QUEUE_BUDGET {
+            assert!(try_send_lossy_message(&tx, &frame));
+        }
         assert!(!try_send_lossy_message(&tx, &frame));
         assert!(tx.try_send(Message::Pong.encode().unwrap()).is_ok());
     }

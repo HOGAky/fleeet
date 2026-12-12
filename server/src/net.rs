@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 use chrono::Utc;
 use dashmap::DashMap;
+pub use fleetcontrol_shared::MAX_SCREEN_FRAME_BASE64_BYTES;
 use fleetcontrol_shared::{
     clamp_screen_params, HallLayout, InstallerShareInfo, Message, OperatorEvent, RemoteInputEvent,
     ScreenFrame, ShadowTarget, TaskStatus, DEFAULT_OPERATION_ORIGIN, PROTOCOL_VERSION,
@@ -26,7 +27,6 @@ use crate::registry::{AgentRecord, AgentStatus, Registry};
 use crate::state::{AgentUi, ConsoleSessionUi, OperationEntry, SharedUi, TransferProgress};
 
 pub const MAX_SCREEN_STREAMS: usize = 4;
-pub const MAX_SCREEN_FRAME_BASE64_BYTES: usize = 2 * 1024 * 1024;
 const SCREEN_BUS_CAPACITY: usize = 32;
 
 pub struct InstallerShareHandle {

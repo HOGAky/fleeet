@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 pub const PROTOCOL_VERSION: u8 = 2;
 pub const DEFAULT_PORT: u16 = 9000;
 pub const DEFAULT_MAX_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_SCREEN_FRAME_BASE64_BYTES: usize = 2 * 1024 * 1024;
 pub const SCREEN_MIN_FPS: u32 = 1;
 pub const SCREEN_MAX_FPS: u32 = 30;
 pub const SCREEN_MIN_QUALITY: u32 = 10;

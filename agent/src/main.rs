@@ -4,6 +4,7 @@ mod console;
 mod encoding;
 mod exec;
 mod net;
+mod screen;
 mod security;
 mod service;
 mod shadow;
@@ -39,10 +40,30 @@ struct Args {
     /// процессом-фазой 1, пользователю не предназначен.
     #[arg(long, hide = true)]
     update_worker: bool,
+    /// Скрытый режим screen capture worker в пользовательской сессии.
+    #[arg(long, hide = true)]
+    screen_worker: bool,
+    /// Имя named pipe, заранее созданного службой с ACL на пользователя сессии.
+    #[arg(long, hide = true)]
+    pipe: Option<String>,
 }
 
 fn main() -> Result<()> {
     let args = Args::parse();
+    // Screen worker запускается в пользовательской сессии и не должен читать
+    // agent.toml/token из ACL-закрытого ProgramData: ему нужен только pipe.
+    if args.screen_worker {
+        let pipe = args
+            .pipe
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("--screen-worker requires --pipe"))?;
+        let _log_guard = init_screen_worker_logging();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .thread_name("fleetcontrol-screen-worker")
+            .build()?;
+        return runtime.block_on(crate::screen::run_screen_worker(pipe));
+    }
     // Фаза 2 самообновления: отсоединённый воркер, ничего кроме подмены бинаря.
     if args.update_worker {
         return service::run_update_worker();
@@ -125,6 +146,31 @@ fn main() -> Result<()> {
         let token_path = crate::config::token_file_path(&config_path);
         run_agent(config, token_path, config_path, shutdown_rx).await
     })
+}
+
+fn init_screen_worker_logging() -> Option<tracing_appender::non_blocking::WorkerGuard> {
+    // ProgramData\\FleetControl намеренно закрыт ACL до SYSTEM/Administrators.
+    // Worker исполняется под обычным пользователем сессии, поэтому его диагностический
+    // лог живёт в пользовательском профиле; основной канал диагностики — typed pipe в службу.
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("TEMP").map(PathBuf::from))
+        .unwrap_or_else(std::env::temp_dir);
+    let directory = base.join("FleetControl").join("logs");
+    if std::fs::create_dir_all(&directory).is_err() {
+        return None;
+    }
+    let file_name = "screen-worker.log";
+    cleanup_old_logs(&directory, file_name);
+    let appender = tracing_appender::rolling::daily(&directory, file_name);
+    let (writer, guard) = tracing_appender::non_blocking(appender);
+    let filter = EnvFilter::try_new("info").unwrap_or_else(|_| EnvFilter::new("info"));
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(writer)
+        .with_ansi(false)
+        .init();
+    Some(guard)
 }
 
 fn init_logging(config: &AgentConfig) -> Option<tracing_appender::non_blocking::WorkerGuard> {

@@ -45,6 +45,10 @@ struct Args {
     /// Run an automated end-to-end check against the first connected agent and exit.
     #[arg(long, alias = "selftest")]
     self_test: bool,
+    /// Держать тестовый screen stream к первому подключённому агенту до Ctrl+C.
+    /// Скрытый ручной инструмент проверки user-session worker на живой машине.
+    #[arg(long, hide = true)]
+    screen_test: bool,
 }
 
 #[cfg(windows)]
@@ -67,9 +71,12 @@ fn attach_console_for_cli(_alloc_fallback: bool) {}
 
 fn maybe_attach_cli_console() {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
-    let is_selftest_or_headless = raw_args
-        .iter()
-        .any(|arg| matches!(arg.as_str(), "--self-test" | "--selftest" | "--no-gui"));
+    let is_selftest_or_headless = raw_args.iter().any(|arg| {
+        matches!(
+            arg.as_str(),
+            "--self-test" | "--selftest" | "--no-gui" | "--screen-test"
+        )
+    });
     let is_help_or_version = raw_args
         .iter()
         .any(|arg| matches!(arg.as_str(), "-h" | "--help" | "-V" | "--version"));
@@ -248,6 +255,11 @@ fn main() -> Result<()> {
         });
     }
 
+    if args.screen_test {
+        runtime.block_on(run_screen_test(network.clone()));
+        return Ok(());
+    }
+
     if args.self_test {
         let self_test_network = network.clone();
         runtime.spawn(async move {
@@ -284,27 +296,50 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-async fn run_self_test(network: NetworkState) {
-    use fleetcontrol_shared::TaskStatus;
+async fn wait_first_agent(network: &NetworkState, prefix: &str) -> String {
     use tokio::time::{sleep, Duration, Instant};
 
-    println!("SELFTEST: waiting for an online agent");
+    println!("{prefix}: waiting for an online agent");
     let wait_deadline = Instant::now() + Duration::from_secs(30);
-    let agent_id = loop {
+    loop {
         if let Some(agent) = network
             .agents
             .iter()
             .next()
             .map(|entry| entry.key().clone())
         {
-            break agent;
+            return agent;
         }
         if Instant::now() > wait_deadline {
-            println!("SELFTEST: no agent connected within 30 seconds");
+            println!("{prefix}: no agent connected within 30 seconds");
             std::process::exit(1);
         }
         sleep(Duration::from_millis(150)).await;
-    };
+    }
+}
+
+async fn run_screen_test(network: NetworkState) {
+    let agent_id = wait_first_agent(&network, "SCREEN-TEST").await;
+    if let Err(error) = network
+        .attach_screen_stream("server-screen-test", &agent_id, 10, 60, 0.5, false)
+        .await
+    {
+        println!("SCREEN-TEST: failed to attach screen stream: {error}");
+        std::process::exit(1);
+    }
+    println!(
+        "SCREEN-TEST: stream to {agent_id} is active; keep this process running and press Ctrl+C to stop"
+    );
+    let _ = tokio::signal::ctrl_c().await;
+    let _ = network.detach_screen_stream("server-screen-test").await;
+    println!("SCREEN-TEST: stream stopped");
+}
+
+async fn run_self_test(network: NetworkState) {
+    use fleetcontrol_shared::TaskStatus;
+    use tokio::time::{sleep, Duration, Instant};
+
+    let agent_id = wait_first_agent(&network, "SELFTEST").await;
 
     println!("SELFTEST: agent {agent_id} connected; testing file deployment");
     let test_file = std::env::temp_dir().join("fleetcontrol-selftest.bat");
@@ -373,7 +408,7 @@ async fn run_self_test(network: NetworkState) {
     println!("SELFTEST: file deployment and BAT execution passed");
 
     println!("SELFTEST: testing remote console");
-    let session_id = match open_console(network.clone(), agent_id, "cmd".into()).await {
+    let session_id = match open_console(network.clone(), agent_id.clone(), "cmd".into()).await {
         Ok(session_id) => session_id,
         Err(error) => {
             println!("SELFTEST: failed to open console: {error}");
@@ -416,6 +451,39 @@ async fn run_self_test(network: NetworkState) {
         println!("SELFTEST: remote console output was not received");
         std::process::exit(1);
     }
+
+    println!("SELFTEST: testing screen stream worker");
+    let mut frame_events = network.screen_bus.subscribe();
+    if let Err(error) = network
+        .attach_screen_stream("server-selftest", &agent_id, 5, 60, 0.5, false)
+        .await
+    {
+        println!("SELFTEST: failed to attach screen stream: {error}");
+        std::process::exit(1);
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let screen_ok = loop {
+        if Instant::now() > deadline {
+            break false;
+        }
+        match tokio::time::timeout(Duration::from_millis(500), frame_events.recv()).await {
+            Ok(Ok(fleetcontrol_shared::OperatorEvent::ScreenFrame { frame, .. }))
+                if frame.source_agent_id == agent_id && frame.width > 0 && frame.height > 0 =>
+            {
+                break true;
+            }
+            Ok(Ok(_)) => {}
+            Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {}
+            Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => break false,
+            Err(_) => {}
+        }
+    };
+    let _ = network.detach_screen_stream("server-selftest").await;
+    if !screen_ok {
+        println!("SELFTEST: no screen frame received within 10 seconds");
+        std::process::exit(1);
+    }
+    println!("SELFTEST: screen worker started and delivered frames");
 
     println!("SELFTEST: all checks passed");
     std::process::exit(0);
