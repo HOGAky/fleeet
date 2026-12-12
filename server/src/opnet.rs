@@ -38,6 +38,9 @@ pub const MAX_CONSOLE_BYTES_PER_SEC: usize = 256 * 1024;
 /// Часть outbound-канала резервируется под контрольные сообщения: даже поток
 /// кадров не может занять все слоты и вытеснить auth/ack/ping.
 pub const OPERATOR_CONTROL_RESERVED_SLOTS: usize = 32;
+/// Кадр имеет смысл только свежим: более четырёх любых сообщений в очереди
+/// означают, что зритель уже не успевает и дальнейшие кадры надо терять.
+pub const OPERATOR_FRAME_QUEUE_BUDGET: usize = 4;
 const MAX_OP_UNAUTHENTICATED: usize = 8;
 const MAX_OP_PER_IP: usize = 2;
 const MAX_CONCURRENT_UPLOADS: usize = 4;
@@ -455,6 +458,12 @@ pub fn try_enqueue_operator_frame(
     message: &OperatorMessage,
 ) -> std::result::Result<bool, &'static str> {
     if tx.capacity() <= OPERATOR_CONTROL_RESERVED_SLOTS {
+        return Ok(false);
+    }
+    let frame_budget_threshold = tx
+        .max_capacity()
+        .saturating_sub(OPERATOR_FRAME_QUEUE_BUDGET);
+    if tx.capacity() <= frame_budget_threshold {
         return Ok(false);
     }
     let encoded = message.encode().map_err(|_| "encode_error")?;
@@ -2205,6 +2214,41 @@ mod tests {
 
         let control = OperatorMessage::Pong { ts_ms: 10 };
         assert!(try_enqueue_operator_msg(&tx, &control).is_ok());
+    }
+
+    #[test]
+    fn screen_frames_drop_once_latency_budget_is_exceeded() {
+        let (tx, mut rx) = mpsc::channel::<String>(OPERATOR_OUTBOUND_CAPACITY);
+        let frame = OperatorMessage::OperatorEvent {
+            event: OperatorEvent::ScreenFrame {
+                seq: 1,
+                frame: fleetcontrol_shared::ScreenFrame {
+                    source_agent_id: "pc-1".into(),
+                    frame_seq: 1,
+                    width: 1280,
+                    height: 720,
+                    jpeg_base64: "anBlZw".into(),
+                    captured_ms: 1,
+                },
+            },
+        };
+
+        for _ in 0..OPERATOR_FRAME_QUEUE_BUDGET {
+            assert_eq!(try_enqueue_operator_frame(&tx, &frame), Ok(true));
+        }
+        assert_eq!(try_enqueue_operator_frame(&tx, &frame), Ok(false));
+
+        // Даже если занятые слоты заполнены контрольными сообщениями, кадр всё
+        // равно дропается: любая очередь означает, что зритель уже отстаёт.
+        let control = OperatorMessage::Ping { ts_ms: 10 };
+        assert!(try_enqueue_operator_msg(&tx, &control).is_ok());
+        assert_eq!(try_enqueue_operator_frame(&tx, &frame), Ok(false));
+
+        // После того как зритель разгрёб очередь ниже latency-бюджета, свежий
+        // кадр снова принимается — поток восстанавливается без реконнекта.
+        rx.try_recv().unwrap();
+        rx.try_recv().unwrap();
+        assert_eq!(try_enqueue_operator_frame(&tx, &frame), Ok(true));
     }
 
     #[tokio::test]

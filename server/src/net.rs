@@ -27,7 +27,7 @@ use crate::state::{AgentUi, ConsoleSessionUi, OperationEntry, SharedUi, Transfer
 
 pub const MAX_SCREEN_STREAMS: usize = 4;
 pub const MAX_SCREEN_FRAME_BASE64_BYTES: usize = 2 * 1024 * 1024;
-const SCREEN_BUS_CAPACITY: usize = 256;
+const SCREEN_BUS_CAPACITY: usize = 32;
 
 pub struct InstallerShareHandle {
     pub url: String,
