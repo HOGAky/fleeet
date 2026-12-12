@@ -622,6 +622,7 @@ struct ActiveWorker {
     reader_task: tokio::task::JoinHandle<()>,
     writer_task: tokio::task::JoinHandle<()>,
     process: WindowsChildProcess,
+    spawned_at: Instant,
 }
 
 struct WorkerBundle {
@@ -737,6 +738,14 @@ async fn supervisor_loop(
             }
             _ = tick.tick() => {
                 if let Some(worker) = active.as_ref() {
+                    // Воркер, проживший минуту, считается здоровым: счётчик
+                    // consecutive failures обнуляется, иначе пять редких падений
+                    // за несколько дней ошибочно склеивались бы в «подряд».
+                    if consecutive_failures > 0
+                        && worker.spawned_at.elapsed() >= Duration::from_secs(60)
+                    {
+                        consecutive_failures = 0;
+                    }
                     if worker.process.has_exited() {
                         restart_after_failure(
                             &outbound,
@@ -1009,6 +1018,7 @@ async fn spawn_worker_windows(params: ScreenParams) -> Result<WorkerBundle> {
             reader_task,
             writer_task,
             process,
+            spawned_at: Instant::now(),
         },
         events: event_rx,
     })
